@@ -1,4 +1,4 @@
--- WasteWiseWeb — SQL only: tables, RLS, triggers, storage policies (run in Supabase SQL Editor).
+-- MessMate — SQL only: tables, RLS, triggers, storage policies (run in Supabase SQL Editor).
 -- Enable extensions if needed
 -- create extension if not exists "uuid-ossp";
 

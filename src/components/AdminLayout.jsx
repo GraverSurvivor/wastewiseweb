@@ -6,7 +6,7 @@ export function AdminLayout() {
       <header className="sticky top-0 z-30 border-b border-white/10 bg-slate-950/80 text-white backdrop-blur-xl">
         <div className="mx-auto flex max-w-5xl items-center justify-between px-4 py-4">
           <Link to="/admin" className="text-sm font-semibold tracking-[0.18em] uppercase text-white/90">
-            WasteWise Admin
+            MessMate Admin
           </Link>
           <div className="flex items-center gap-2 text-sm">
             <Link

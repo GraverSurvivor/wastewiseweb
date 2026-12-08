@@ -14,7 +14,7 @@ BioScan Pro — Face Recognition System
 - Confidence threshold raised to 80 for better real-world matching
 - FIXED: Duplicate face check now uses majority-vote + relaxed threshold (0.35)
          so same face cannot be enrolled under a different USN
-- Talks to the WasteWiseWeb API on Vercel, signed in as an admin account
+- Talks to the MessMate API on Vercel, signed in as an admin account
   (settings in scanner/.env — see .env.example). Enrollment checks the USN
   is a registered student; scanning marks the booking attended, which the
   student app turns into a notification.
@@ -103,7 +103,7 @@ def _post_json(url, payload, headers, timeout=15):
 
 
 class ApiClient:
-    """Signs in to Supabase as the scanner's admin account and calls the WasteWiseWeb API."""
+    """Signs in to Supabase as the scanner's admin account and calls the MessMate API."""
 
     def __init__(self, cfg):
         self.cfg      = cfg
@@ -522,12 +522,12 @@ class App:
                           + ", ".join(v.get("usn", "?") for v in old), "hi")
 
     def _connect_api(self):
-        """Sign in to WasteWiseWeb in the background so the first scan is fast."""
+        """Sign in to MessMate in the background so the first scan is fast."""
         def _go():
             try:
                 self.api.token()
                 self.root.after(0, lambda: self._log(
-                    f"Connected to WasteWiseWeb as {self.api.cfg['SCANNER_EMAIL']}", "ok"))
+                    f"Connected to MessMate as {self.api.cfg['SCANNER_EMAIL']}", "ok"))
             except ApiError as e:
                 self.root.after(0, lambda m=str(e): self._log(m, "err"))
         threading.Thread(target=_go, daemon=True).start()
@@ -1018,7 +1018,7 @@ class App:
     _DENY_SPEECH = {
         "not_booked": "Meal not booked.",
         "no_meal":    "No meal is being served right now.",
-        "not_found":  "You are not registered on WasteWise.",
+        "not_found":  "You are not registered on MessMate.",
     }
 
     def _greet(self, info, granted, api_message="", reason=""):
@@ -1179,10 +1179,10 @@ class App:
                 self._reset_enroll_form()
                 return
 
-        # ── USN must belong to a student registered in the WasteWiseWeb app ──
+        # ── USN must belong to a student registered in the MessMate app ──
         self.save_btn.config(state=tk.DISABLED, fg=DIM, highlightbackground=BORDER)
-        self._set_stat(f"VERIFYING {usn} WITH WASTEWISEWEB…", "hi")
-        self._log(f"Checking {usn} with WasteWiseWeb…", "hi")
+        self._set_stat(f"VERIFYING {usn} WITH MESSMATE…", "hi")
+        self._log(f"Checking {usn} with MessMate…", "hi")
 
         def _check():
             try:
@@ -1313,7 +1313,7 @@ class App:
                 self.api.post("/scanner/unenroll", {"usn": usn})
             except ApiError as e:
                 self.root.after(0, lambda m=str(e): self._log(
-                    f"Could not update {usn} in WasteWiseWeb: {m}", "err"))
+                    f"Could not update {usn} in MessMate: {m}", "err"))
         threading.Thread(target=_go, daemon=True).start()
 
     # ─────────────────────────── Helpers ─────────────────────────────────────

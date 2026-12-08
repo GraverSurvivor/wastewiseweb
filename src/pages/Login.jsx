@@ -325,11 +325,11 @@ export function Login() {
               <div className="hero-surface px-5 py-6 sm:px-7 sm:py-7">
                 <div className="relative z-10">
                   <div className="mb-5 inline-flex h-16 w-16 items-center justify-center rounded-[22px] bg-white/18 text-3xl font-bold text-white shadow-lg shadow-slate-950/10">
-                    W
+                    M
                   </div>
                   <p className="section-kicker text-white/72">RVCE Mess Experience</p>
                   <h1 className="mt-2 max-w-xl text-4xl font-bold tracking-tight text-white sm:text-[2.8rem]">
-                    WasteWiseWeb
+                    MessMate
                   </h1>
                   <p className="mt-3 max-w-xl text-base leading-7 text-white/80">
                     A cleaner, smarter mess platform for booking meals, reducing waste, and keeping students and wardens on the same page.

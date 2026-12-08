@@ -10,7 +10,7 @@ def create_app() -> FastAPI:
     raw_origins = os.environ.get("CORS_ORIGINS", "").strip()
     origins = [item.strip() for item in raw_origins.split(",") if item.strip()]
     app = FastAPI(
-        title="WasteWiseWeb API",
+        title="MessMate API",
         version="1.0.0",
         docs_url="/api/docs",
         redoc_url="/api/redoc",

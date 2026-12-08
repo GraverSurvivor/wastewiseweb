@@ -544,7 +544,7 @@ async def face_recognize(
                 "ok": True,
                 "granted": False,
                 "reason": "not_found",
-                "message": f"{usn} is not registered on WasteWiseWeb",
+                "message": f"{usn} is not registered on MessMate",
             }
 
         await reconcile_expired_bookings(token, student_id=stu["id"])
@@ -604,7 +604,7 @@ async def scanner_enroll(
         if not stu:
             raise HTTPException(
                 404,
-                f"No student with USN {usn} has registered on WasteWiseWeb yet.",
+                f"No student with USN {usn} has registered on MessMate yet.",
             )
         await sb.rest_patch(
             f"students?id=eq.{stu['id']}",
