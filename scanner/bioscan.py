@@ -67,7 +67,7 @@ def load_config():
               "SCANNER_EMAIL", "SCANNER_PASSWORD"):
         if os.environ.get(k):
             cfg[k] = os.environ[k]
-    cfg.setdefault("API_BASE", "https://wastewiseweb-rvce.vercel.app")
+    cfg.setdefault("API_BASE", "https://rvce-messmate.vercel.app")
     return cfg
 
 
