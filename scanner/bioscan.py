@@ -218,10 +218,10 @@ class FaceEngine:
     to them than to anybody else (see MATCH_DISTANCE / MATCH_MARGIN).
     """
     PIPELINE       = 2      # profiles saved by older versions can't be compared with this one
-    MATCH_DISTANCE = 0.30   # FaceNet512 cosine distance; DeepFace's own verify threshold
+    MATCH_DISTANCE = 0.35   # FaceNet512 cosine distance (same person ~0.10, different people 0.36+)
     MATCH_MARGIN   = 0.10   # best match must beat the runner-up person by this much
-    SCAN_MIN_CONF  = 0.90   # MTCNN confidence needed to trust a face during scanning
-    ENROLL_MIN_CONF = 0.95  # stricter while enrolling: only clear samples are stored
+    SCAN_MIN_CONF  = 0.80   # MTCNN confidence needed to use a face (turned heads score lower)
+    ENROLL_MIN_CONF = 0.80
 
     def __init__(self):
         self.detector   = cv2.CascadeClassifier(CASCADE)
@@ -440,9 +440,9 @@ class App:
     _CONFIRM_RECOGNITIONS = 3    # same person this many times in a row on one face before acting
     _RECOGNIZE_EVERY      = 0.25 # seconds between recognitions of the same face
     _TRACK_TIMEOUT        = 1.0  # forget a face this long after it leaves the frame
-    _POSE_YAW   = 0.12   # head turn needed vs the straight sample (nose offset, in eye-widths)
-    _POSE_PITCH = 0.07   # chin up/down needed vs the straight sample
-    _POSE_MAX_YAW = 0.75 # beyond this the face is too side-on to recognise well
+    _POSE_YAW   = 0.10   # head turn needed vs the straight sample (nose offset, in eye-widths)
+    _POSE_PITCH = 0.06   # chin up/down needed vs the straight sample
+    _POSE_MAX_YAW = 1.2  # only a fully side-on face is refused
     # Guided enrollment: one pose per sample so the profile covers several angles
     _POSES = ("LOOK STRAIGHT AT THE CAMERA",
               "TURN HEAD SLIGHTLY LEFT",
@@ -700,7 +700,7 @@ class App:
             gray  = cv2.equalizeHist(raw_gray)   # same preprocessing the stored embeddings used
 
             # Detect ALL faces in frame
-            all_faces = self.engine.detect(raw_gray, allow_profile=self.mode == "register")
+            all_faces = self.engine.detect(raw_gray, allow_profile=True)
             # Hold the last boxes briefly so one missed frame doesn't make the
             # face "disappear" (which reset votes and broke Capture)
             now_t = time.time()
@@ -730,12 +730,13 @@ class App:
                 if len(self.buf) < 5:
                     put_text(display,f"NEXT: {self._POSES[len(self.buf)]}",
                                 (10,h-34),cv2.FONT_HERSHEY_PLAIN,1.2,(0,204,255),2)
-                    if largest is not None and time.time() - self._pose_hint_at > 0.3:
+                    if time.time() - self._pose_hint_at > 0.3:
                         self._pose_hint_at = time.time()
-                        r = self.engine.analyze(frame, largest, min_conf=FaceEngine.ENROLL_MIN_CONF, embed=False)
+                        r = self.engine.analyze(frame, largest or (0, 0, w, h),
+                                                min_conf=FaceEngine.ENROLL_MIN_CONF, embed=False)
                         self._pose_hint = (("FACE NOT CLEAR - LOOK AT THE CAMERA", (0, 130, 255)) if r is None
                                            else self._pose_feedback(len(self.buf), r["pose"]))
-                    if largest is not None and self._pose_hint[0]:
+                    if self._pose_hint[0]:
                         put_text(display, self._pose_hint[0], (10, 26),
                                  cv2.FONT_HERSHEY_PLAIN, 1.3, self._pose_hint[1], 2)
                 put_text(display,f"SAMPLES: {len(self.buf)}/5",
@@ -1092,11 +1093,9 @@ class App:
         if frame is None: self._log("Camera not ready","err"); return
         if len(self.buf) >= 5:
             self._log("5 samples captured — press SAVE PROFILE","hi"); beep_click(); return
-        if len(faces)==0: self._log("No face detected — reposition","hi"); beep_click(); return
-
-        # Enrollment always uses the largest face only
-        largest = self.engine.largest_face(faces)
-        if largest is None: self._log("No face detected","err"); return
+        # Enrollment always uses the largest face only; if the quick detector
+        # missed a turned head, MTCNN searches the whole frame instead
+        largest = self.engine.largest_face(faces) or (0, 0, frame.shape[1], frame.shape[0])
         x,y,fw,fh = largest
         n = len(self.buf)
 
@@ -1113,10 +1112,6 @@ class App:
         if col != (0, 255, 136):
             refuse(f"Pose not matched: {hint.lower()}"); return
 
-        # ── Every sample must be the same person as the first one ──
-        if n and self.engine.distance(sample["emb"], self.buf[0]["emb"]) > 0.5:
-            refuse("This looks like a different person. Same person for all 5 samples"); return
-
         yaw, pitch = sample["pose"]
         if n == 0:
             self._pose_base = (yaw, pitch); self._pose_dir = {}
@@ -1126,7 +1121,7 @@ class App:
         self.buf.append(sample)
 
         try:
-            tc=cv2.resize(cv2.cvtColor(frame[y:y+fh,x:x+fw],cv2.COLOR_BGR2RGB),(52,52))
+            tc=cv2.resize(cv2.cvtColor(sample["face"],cv2.COLOR_BGR2RGB),(52,52))
             ph=ImageTk.PhotoImage(Image.fromarray(tc))
             lb=tk.Label(self.thumb_row,image=ph,bg=PANEL,
                         highlightbackground=BORDER,highlightthickness=1)
