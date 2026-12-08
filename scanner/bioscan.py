@@ -32,8 +32,22 @@ FACES_DIR  = os.path.join(BASE_DIR, "faces")
 MODEL_FILE = os.path.join(BASE_DIR, "model.yml")
 DB_FILE    = os.path.join(BASE_DIR, "registry.json")
 CASCADE    = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+CASCADE_ALT     = cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml"
+CASCADE_PROFILE = cv2.data.haarcascades + "haarcascade_profileface.xml"
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 os.makedirs(FACES_DIR, exist_ok=True)
+
+
+_CV_CHARS = {"—": "-", "–": "-", "✔": "OK", "✘": "X",
+             "…": "...", "’": "'", "‘": "'"}
+
+def cv_text(text):
+    """cv2.putText draws only ASCII (other characters come out as '???')."""
+    text = "".join(_CV_CHARS.get(ch, ch) for ch in str(text))
+    return text.encode("ascii", "ignore").decode()
+
+def put_text(img, text, *args):
+    cv2.putText(img, cv_text(text), *args)
 
 
 def load_config():
@@ -198,6 +212,10 @@ def speak(text):
 class FaceEngine:
     def __init__(self):
         self.detector   = cv2.CascadeClassifier(CASCADE)
+        self.detector_alt     = cv2.CascadeClassifier(CASCADE_ALT)
+        self.detector_profile = cv2.CascadeClassifier(CASCADE_PROFILE)
+        # Local contrast fix: works with a bright window/wall behind the person
+        self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         self.recognizer = None
         self.db         = load_db()
         self.trained    = False
@@ -220,11 +238,21 @@ class FaceEngine:
         except Exception as e:
             print(f"[Engine] DeepFace load error: {e}")
 
-    def detect(self, gray):
-        faces = self.detector.detectMultiScale(
-            gray, scaleFactor=1.1, minNeighbors=4,
-            minSize=(80,80), flags=cv2.CASCADE_SCALE_IMAGE)
-        return faces if len(faces) else []
+    def detect(self, gray, allow_profile=False):
+        """gray = raw grayscale frame. Tries the frontal cascade, then a more
+        tolerant one, then (enrollment only) profile cascades for turned heads."""
+        g = self.clahe.apply(gray)
+        opts = dict(scaleFactor=1.1, minSize=(60, 60), flags=cv2.CASCADE_SCALE_IMAGE)
+        faces = self.detector.detectMultiScale(g, minNeighbors=4, **opts)
+        if len(faces) == 0:
+            faces = self.detector_alt.detectMultiScale(g, minNeighbors=3, **opts)
+        if len(faces) == 0 and allow_profile:
+            faces = self.detector_profile.detectMultiScale(g, minNeighbors=4, **opts)
+            if len(faces) == 0:
+                w = g.shape[1]
+                flipped = self.detector_profile.detectMultiScale(cv2.flip(g, 1), minNeighbors=4, **opts)
+                faces = [(w - x - fw, y, fw, fh) for (x, y, fw, fh) in flipped]
+        return [tuple(int(v) for v in f) for f in faces] if len(faces) else []
 
     def largest_face(self, faces):
         """Return only the largest (closest) face — used for enrollment only."""
@@ -261,7 +289,8 @@ class FaceEngine:
             "name":      name,
             "usn":       usn.upper(),
             "ts":        datetime.now().isoformat(),
-            "embedding": avg_embedding
+            "embedding": avg_embedding,
+            "embeddings": [list(map(float, e)) for e in embeddings],  # one per pose
         }
         save_db(self.db)
 
@@ -276,6 +305,19 @@ class FaceEngine:
 
     def _train(self):
         pass
+
+    @staticmethod
+    def _profile_distance(query_emb, info):
+        """Cosine distance to the closest stored angle (older profiles only have the average)."""
+        stored = info.get("embeddings") or []
+        if "embedding" in info:
+            stored = stored + [info["embedding"]]
+        best = float("inf")
+        for emb in stored:
+            e = np.array(emb)
+            cos_sim = np.dot(query_emb, e) / (np.linalg.norm(query_emb) * np.linalg.norm(e) + 1e-9)
+            best = min(best, 1 - cos_sim)
+        return best
 
     def predict(self, gray_face):
         if not self.trained or not self.db or not self._model_ready:
@@ -300,11 +342,7 @@ class FaceEngine:
         for label, info in self.db.items():
             if "embedding" not in info:
                 continue
-            stored_emb = np.array(info["embedding"])
-            cos_sim = np.dot(query_emb, stored_emb) / (
-                np.linalg.norm(query_emb) * np.linalg.norm(stored_emb) + 1e-9
-            )
-            dist = 1 - cos_sim
+            dist = self._profile_distance(query_emb, info)
 
             if dist < best_dist:
                 best_dist = dist
@@ -356,11 +394,7 @@ class FaceEngine:
             for label, info in self.db.items():
                 if "embedding" not in info:
                     continue
-                stored_emb = np.array(info["embedding"])
-                cos_sim    = np.dot(query_emb, stored_emb) / (
-                    np.linalg.norm(query_emb) * np.linalg.norm(stored_emb) + 1e-9
-                )
-                dist = 1 - cos_sim
+                dist = self._profile_distance(query_emb, info)
                 if dist < threshold:
                     match_counts[label] = match_counts.get(label, 0) + 1
                     match_info[label]   = info
@@ -396,6 +430,13 @@ class App:
     _SCAN_COOLDOWN  = 8   # seconds before same USN can be scanned again
     _RESET_DELAY    = 4   # seconds after result shown before auto-reset
     _API_RETRIES    = 3   # retry API this many times before giving up
+    _HOLD_SECONDS   = 0.6 # keep showing a face box this long after a missed detection
+    # Guided enrollment: one pose per sample so the profile covers several angles
+    _POSES = ("LOOK STRAIGHT AT THE CAMERA",
+              "TURN HEAD SLIGHTLY LEFT",
+              "TURN HEAD SLIGHTLY RIGHT",
+              "TILT CHIN SLIGHTLY UP",
+              "TILT CHIN SLIGHTLY DOWN")
 
     def __init__(self, root):
         self.root      = root
@@ -418,6 +459,8 @@ class App:
         self._latest_frame   = None
         self._display_frame  = None
         self._det_faces      = []
+        self._held_faces     = []
+        self._held_until     = 0.0
         self._frame_lock     = threading.Lock()
         self._det_lock       = threading.Lock()
 
@@ -528,7 +571,7 @@ class App:
         self.thumb_row=tk.Frame(self.ep,bg=PANEL,height=60)
         self.thumb_row.pack(fill=tk.X,padx=16); self.thumb_row.pack_propagate(False)
         self.thumbs=[]
-        self.samp_lbl=tk.Label(self.ep,text="0 / 5 samples captured",font=FSM,bg=PANEL,fg=MUTED)
+        self.samp_lbl=tk.Label(self.ep,text=self._samples_text(0),font=FSM,bg=PANEL,fg=MUTED)
         self.samp_lbl.pack(anchor="w",padx=16,pady=(2,8))
         self.cap_btn=tk.Button(self.ep,text="⬤  CAPTURE FACE",
                                 font=("Courier New",11,"bold"),
@@ -630,11 +673,18 @@ class App:
                 continue
 
             frame = cv2.flip(frame, 1)
-            gray  = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            gray  = cv2.equalizeHist(gray)
+            raw_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            gray  = cv2.equalizeHist(raw_gray)   # same preprocessing the stored embeddings used
 
             # Detect ALL faces in frame
-            all_faces = self.engine.detect(gray)
+            all_faces = self.engine.detect(raw_gray, allow_profile=self.mode == "register")
+            # Hold the last boxes briefly so one missed frame doesn't make the
+            # face "disappear" (which reset votes and broke Capture)
+            now_t = time.time()
+            if len(all_faces):
+                self._held_faces, self._held_until = all_faces, now_t + self._HOLD_SECONDS
+            elif now_t < self._held_until:
+                all_faces = self._held_faces
 
             display = frame.copy()
             h, w = display.shape[:2]
@@ -652,9 +702,12 @@ class App:
                     ov=display.copy()
                     cv2.rectangle(ov,(fx,fy),(fx+fw,fy+fh),(0,255,136),-1)
                     cv2.addWeighted(ov,0.12,display,0.88,0,display)
-                    cv2.putText(display,"FACE DETECTED",(fx,fy-8),
+                    put_text(display,"FACE DETECTED",(fx,fy-8),
                                 cv2.FONT_HERSHEY_PLAIN,1.1,(0,255,136),1)
-                cv2.putText(display,f"SAMPLES: {len(self.buf)}/5",
+                if len(self.buf) < 5:
+                    put_text(display,f"NEXT: {self._POSES[len(self.buf)]}",
+                                (10,h-34),cv2.FONT_HERSHEY_PLAIN,1.2,(0,204,255),2)
+                put_text(display,f"SAMPLES: {len(self.buf)}/5",
                             (10,h-14),cv2.FONT_HERSHEY_PLAIN,1.0,(0,180,80),1)
 
             elif self.mode == "scan" and self.scanning:
@@ -696,14 +749,14 @@ class App:
                         ov=display.copy()
                         cv2.rectangle(ov,(fx,fy),(fx+fw,fy+fh),col,-1)
                         cv2.addWeighted(ov,0.12,display,0.88,0,display)
-                        cv2.putText(display,info['name'],
+                        put_text(display,info['name'],
                                     (fx,fy-22),cv2.FONT_HERSHEY_PLAIN,1.2,col,1)
 
                         if votes < needed:
                             bar_w = int((fw * votes) / needed)
                             cv2.rectangle(display,(fx,fy+fh+4),(fx+bar_w,fy+fh+10),(0,255,136),-1)
                             cv2.rectangle(display,(fx,fy+fh+4),(fx+fw,fy+fh+10),(0,100,50),1)
-                            cv2.putText(display,f"CONFIRMING... {votes}/{needed}",
+                            put_text(display,f"CONFIRMING... {votes}/{needed}",
                                         (fx,fy-8),cv2.FONT_HERSHEY_PLAIN,0.9,(0,200,200),1)
                         else:
                             if access_result is True:
@@ -718,7 +771,7 @@ class App:
                                 status_text = "CHECKING BOOKING..."
                                 status_col  = (0, 255, 136)
 
-                            cv2.putText(display, status_text,
+                            put_text(display, status_text,
                                         (fx,fy-8),cv2.FONT_HERSHEY_PLAIN,1.0,status_col,1)
 
                             # ── Per-person cooldown check ──
@@ -745,7 +798,7 @@ class App:
                     else:
                         # Unknown face
                         cv2.rectangle(display,(fx,fy),(fx+fw,fy+fh),(0,130,130),2)
-                        cv2.putText(display,"UNKNOWN",(fx,fy-8),
+                        put_text(display,"UNKNOWN",(fx,fy-8),
                                     cv2.FONT_HERSHEY_PLAIN,1.1,(0,130,130),1)
 
                 # ── Reset vote counts only for USNs that left the frame ──
@@ -772,10 +825,10 @@ class App:
                 cv2.addWeighted(ov,0.82,display,0.18,0,display)
                 border_col = self._greet_color
                 cv2.rectangle(display,(bx,by),(bx+bw,by+bh),border_col,1)
-                cv2.putText(display,lines[0],(bx+14,by+30),
+                put_text(display,lines[0],(bx+14,by+30),
                             cv2.FONT_HERSHEY_DUPLEX,0.72,border_col,1)
                 if len(lines)>1:
-                    cv2.putText(display,lines[1],(bx+14,by+58),
+                    put_text(display,lines[1],(bx+14,by+58),
                                 cv2.FONT_HERSHEY_PLAIN,1.0,border_col,1)
 
             with self._frame_lock:
@@ -940,6 +993,8 @@ class App:
             faces = list(self._det_faces)
 
         if frame is None: self._log("Camera not ready","err"); return
+        if len(self.buf) >= 5:
+            self._log("5 samples captured — press SAVE PROFILE","hi"); beep_click(); return
         if len(faces)==0: self._log("No face detected — reposition","hi"); beep_click(); return
 
         # Enrollment always uses the largest face only
@@ -961,9 +1016,12 @@ class App:
         except: pass
 
         n=len(self.buf)
-        self.samp_lbl.config(text=f"{n} / 5 samples captured")
+        self.samp_lbl.config(text=self._samples_text(n))
         beep_click()
-        self._log(f"Sample {n} — {name} [{usn}]","ok")
+        self._log(f"Sample {n} ({self._POSES[n-1].lower()}) — {name} [{usn}]","ok")
+        if n < 5:
+            self._log(f"Next: {self._POSES[n].lower()}","hi")
+            speak(self._POSES[n].lower())
         if n>=5:
             self.save_btn.config(state=tk.NORMAL,fg=GREEN,highlightbackground=GREEN)
 
@@ -1046,6 +1104,11 @@ class App:
 
     # ─────────────────────────── Scan ────────────────────────────────────────
 
+    def _samples_text(self, n):
+        if n >= 5:
+            return "5 / 5 samples captured — ready to save"
+        return f"{n} / 5 samples captured — next: {self._POSES[n].lower()}"
+
     def _reset_enroll_form(self):
         self.name_v.set("")
         self.usn_v.set("")
@@ -1053,7 +1116,7 @@ class App:
         for lb in self.thumbs:
             lb.destroy()
         self.thumbs = []
-        self.samp_lbl.config(text="0 / 5 samples captured")
+        self.samp_lbl.config(text=self._samples_text(0))
         self.save_btn.config(state=tk.DISABLED, fg=DIM, highlightbackground=BORDER)
 
     def _toggle_scan(self):
