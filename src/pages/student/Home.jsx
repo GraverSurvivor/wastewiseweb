@@ -17,6 +17,7 @@ import {
   isAnnouncementActive,
 } from '../../utils/announcements'
 import {
+  notifyAttendance,
   requestNotifyPermission,
   scheduleMealEndReminder,
 } from '../../utils/notifications'
@@ -167,59 +168,59 @@ export function StudentHome() {
     return () => { supabase.removeChannel(channel) }
   }, [load, student?.id, supabase])
 
-  // NEW: realtime attendance notification from face scanner
-useEffect(() => {
-  if (!supabase || !student?.id) return
+  // Attendance notification: the BioScan face scanner marks the booking as
+  // attended, and this poll turns that change into a toast + system notification.
+  useEffect(() => {
+    if (!supabase || !student?.id) return
 
-  let lastStatuses = {}
+    let cancelled = false
+    let intervalId = null
+    let inFlight = false
+    const lastStatuses = {}
 
-  const checkAttendance = async () => {
-    console.log("🔄 Polling attendance...") // debug line
-    const { data } = await supabase
-      .from('bookings')
-      .select('meal_type, status')
-      .eq('student_id', student.id)
-      .eq('date', today)
+    const fetchToday = () =>
+      supabase
+        .from('bookings')
+        .select('meal_type, status')
+        .eq('student_id', student.id)
+        .eq('date', today)
 
-    if (!data) return
-
-    data.forEach((row) => {
-      const prev = lastStatuses[row.meal_type]
-      if (prev && prev !== 'attended' && row.status === 'attended') {
-        const mealLabel = row.meal_type.charAt(0).toUpperCase() + row.meal_type.slice(1)
-        setAttendanceToast({
-          title: `${mealLabel} attendance marked! 🎉`,
-          message: `Welcome to the mess, ${student.name}! Enjoy your ${row.meal_type}.`,
+    const checkAttendance = async () => {
+      if (inFlight) return
+      inFlight = true
+      try {
+        const { data } = await fetchToday()
+        if (cancelled || !data) return
+        data.forEach((row) => {
+          const prev = lastStatuses[row.meal_type]
+          if (prev && prev !== 'attended' && row.status === 'attended') {
+            const mealLabel = row.meal_type.charAt(0).toUpperCase() + row.meal_type.slice(1)
+            const title = `${mealLabel} attendance marked! 🎉`
+            const message = `Welcome to the mess, ${student.name}! Enjoy your ${row.meal_type}.`
+            setAttendanceToast({ title, message })
+            notifyAttendance(title, message)
+            load()
+          }
+          lastStatuses[row.meal_type] = row.status
         })
-        load()
+      } finally {
+        inFlight = false
       }
-      lastStatuses[row.meal_type] = row.status
-    })
-  }
+    }
 
-  supabase
-    .from('bookings')
-    .select('meal_type, status')
-    .eq('student_id', student.id)
-    .eq('date', today)
-    .then(({ data }) => {
+    fetchToday().then(({ data }) => {
+      if (cancelled) return
       if (data) data.forEach((row) => {
         lastStatuses[row.meal_type] = row.status
       })
-      // Start polling only after initial load
-      const interval = setInterval(checkAttendance, 5000)
-      // Store interval id for cleanup — use a ref or closure
-      window._attendanceInterval = interval
+      intervalId = window.setInterval(checkAttendance, 5000)
     })
 
-  return () => {
-    if (window._attendanceInterval) {
-      clearInterval(window._attendanceInterval)
-      window._attendanceInterval = null
+    return () => {
+      cancelled = true
+      if (intervalId) window.clearInterval(intervalId)
     }
-  }
-
-}, [student?.id, student?.name, today, supabase, load])
+  }, [student?.id, student?.name, today, supabase, load])
 
   useEffect(() => {
     requestNotifyPermission()

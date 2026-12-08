@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
 from pydantic import BaseModel, Field
@@ -19,6 +21,7 @@ from .meals import (
     MEALS,
     MEAL_KEYS,
     can_cancel_booking,
+    get_active_serving_meal,
     is_booking_closed,
     meal_window_end_ist,
     now_ist,
@@ -470,96 +473,164 @@ async def scanner_student(
         "granted": True,
         "message": f"Access granted - {student['name']} ({student['roll_number']})",
     }
+
+
+# ─────────────── BioScan face scanner (scanner/bioscan.py) ───────────────
+# The desktop scanner signs in as an admin account and sends that session's
+# access token, so these endpoints run under the same RLS admin policies as
+# the web /scanner page and need no service-role key.
+
+_USN_RE = re.compile(r"^[A-Z0-9]{4,20}$")
+
+
 class FaceRecognizeBody(BaseModel):
     usn: str
-    name: str
-    status: str
-    message: str
-    timestamp: str
+    name: str = ""
+    status: str = "recognized"
+    message: str = ""
+    timestamp: str = ""
+
+
+class ScannerEnrollBody(BaseModel):
+    usn: str
+    name: str = ""
+
+
+def _normalize_usn(raw: str) -> str:
+    usn = (raw or "").strip().upper()
+    if not _USN_RE.match(usn):
+        raise HTTPException(400, f"Invalid USN '{raw}'.")
+    return usn
+
+
+async def _scanner_admin_token(authorization: str | None) -> str:
+    token, uid, _ = await auth_context(authorization)
+    if not await is_admin(token, uid):
+        raise HTTPException(403, "Scanner account is not an admin.")
+    return token
+
+
+async def _student_by_usn(token: str, usn: str) -> dict | None:
+    rows = await sb.rest_get(
+        "students?select=id,name,roll_number,face_registered"
+        f"&roll_number=ilike.{quote(usn, safe='')}",
+        token,
+    )
+    return rows[0] if isinstance(rows, list) and rows else None
+
 
 @router.post("/scanner/face-recognize")
-async def face_recognize(body: FaceRecognizeBody):
-    """Called by Raspberry Pi / face scanner when a face is recognized"""
-    
-    # Get current meal type based on IST time
-    current_meal = get_current_meal()
+async def face_recognize(
+    body: FaceRecognizeBody,
+    authorization: str | None = Header(None),
+):
+    """Called by the BioScan desktop scanner when it recognizes a face."""
+    token = await _scanner_admin_token(authorization)
+    usn = _normalize_usn(body.usn)
+
+    current_meal = get_active_serving_meal(now_ist())
     if not current_meal:
-        return {"ok": False, "message": "No active meal slot right now"}
-    
-    today = today_ist_iso()
-    
-    # Find student by roll number
-    rows = await sb.rest_get(
-        f"students?select=id,name,roll_number&roll_number=eq.{body.usn.strip()}",
-        None,  # use service role
-        use_service=True
-    )
-    stu = rows[0] if isinstance(rows, list) and rows else None
-    
-    if not stu:
-        return {"ok": False, "granted": False, "message": "Student not found"}
-    
-    # Check booking
-    brows = await sb.rest_get(
-        f"bookings?select=*&student_id=eq.{stu['id']}"
-        f"&date=eq.{today}&meal_type=eq.{current_meal}",
-        None,
-        use_service=True
-    )
-    booking = brows[0] if isinstance(brows, list) and brows else None
-    
-    if not booking or booking.get("status") == "cancelled":
         return {
             "ok": True,
             "granted": False,
-            "message": f"{stu['name']} has not booked {current_meal}"
+            "reason": "no_meal",
+            "message": "No meal is being served right now",
         }
-    
-    if booking.get("status") == "attended":
-        return {
-            "ok": True,
-            "granted": True,
-            "message": f"{stu['name']} already entered"
-        }
-    
-    # Mark attended
-    from datetime import datetime, timezone
-    ts = datetime.now(timezone.utc).isoformat()
-    await sb.rest_patch(
-        f"bookings?id=eq.{booking['id']}",
-        None,
-        {"status": "attended", "attended_at": ts},
-        use_service=True
-    )
-    
+
+    try:
+        stu = await _student_by_usn(token, usn)
+        if not stu:
+            return {
+                "ok": True,
+                "granted": False,
+                "reason": "not_found",
+                "message": f"{usn} is not registered on WasteWiseWeb",
+            }
+
+        await reconcile_expired_bookings(token, student_id=stu["id"])
+        brows = await sb.rest_get(
+            "bookings?select=id,status"
+            f"&student_id=eq.{stu['id']}&date=eq.{today_ist_iso()}"
+            f"&meal_type=eq.{current_meal}",
+            token,
+        )
+        booking = brows[0] if isinstance(brows, list) and brows else None
+
+        if not booking or booking.get("status") in ("cancelled", "no_show"):
+            return {
+                "ok": True,
+                "granted": False,
+                "reason": "not_booked",
+                "meal": current_meal,
+                "message": f"{stu['name']} has not booked {current_meal}",
+            }
+
+        if booking.get("status") == "attended":
+            return {
+                "ok": True,
+                "granted": True,
+                "reason": "already_attended",
+                "meal": current_meal,
+                "message": f"{stu['name']} already entered for {current_meal}",
+            }
+
+        await sb.rest_patch(
+            f"bookings?id=eq.{booking['id']}",
+            token,
+            {"status": "attended", "attended_at": datetime.now(timezone.utc).isoformat()},
+        )
+    except RuntimeError as exc:
+        raise HTTPException(502, f"Database error: {exc}") from exc
+
     return {
         "ok": True,
         "granted": True,
-        "message": f"Welcome {stu['name']}! Enjoy your {current_meal}"
+        "reason": "granted",
+        "meal": current_meal,
+        "message": f"Welcome {stu['name']}! Enjoy your {current_meal}",
     }
 
 
-def get_current_meal():
-    # from .meals import now_ist
-    # now = now_ist()
-    # hour = now.hour
-    # minute = now.minute
-    # current_time = hour * 60 + minute
-    
-    # print(f"[SCANNER] Current IST time: {hour}:{minute:02d} ({current_time} mins)")
+@router.post("/scanner/enroll")
+async def scanner_enroll(
+    body: ScannerEnrollBody,
+    authorization: str | None = Header(None),
+):
+    """Checks the USN belongs to a registered student and marks their face as registered."""
+    token = await _scanner_admin_token(authorization)
+    usn = _normalize_usn(body.usn)
+    try:
+        stu = await _student_by_usn(token, usn)
+        if not stu:
+            raise HTTPException(
+                404,
+                f"No student with USN {usn} has registered on WasteWiseWeb yet.",
+            )
+        await sb.rest_patch(
+            f"students?id=eq.{stu['id']}",
+            token,
+            {"face_registered": True},
+        )
+    except RuntimeError as exc:
+        raise HTTPException(502, f"Database error: {exc}") from exc
+    return {"ok": True, "name": stu["name"], "roll_number": stu["roll_number"]}
 
-    # # Breakfast: 7:30 - 9:00
-    # if 450 <= current_time <= 540:
-    #     return "breakfast"
-    # # Lunch: 12:00 - 14:00
-    # elif 720 <= current_time <= 840:
-    #     return "lunch"
-    # # Snacks: 16:30 - 17:30
-    # elif 990 <= current_time <= 1050:
-    #     return "snacks"
-    # # Dinner: 19:30 - 21:30
-    # elif 990 <= current_time <= 1290:
-    #     return "dinner"
-    
-    # return None
-    return "dinner"  # TEMPORARY — remove after testing
+
+@router.post("/scanner/unenroll")
+async def scanner_unenroll(
+    body: ScannerEnrollBody,
+    authorization: str | None = Header(None),
+):
+    token = await _scanner_admin_token(authorization)
+    usn = _normalize_usn(body.usn)
+    try:
+        stu = await _student_by_usn(token, usn)
+        if stu:
+            await sb.rest_patch(
+                f"students?id=eq.{stu['id']}",
+                token,
+                {"face_registered": False},
+            )
+    except RuntimeError as exc:
+        raise HTTPException(502, f"Database error: {exc}") from exc
+    return {"ok": True, "found": bool(stu)}
