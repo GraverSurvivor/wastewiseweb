@@ -210,33 +210,56 @@ def speak(text):
 
 
 class FaceEngine:
+    """
+    Recognition pipeline (identical for enrollment and scanning):
+      colour crop around the Haar box -> MTCNN (face + eyes/nose/mouth) ->
+      rotate so the eyes are level -> square face crop -> FaceNet512 embedding.
+    A face is matched only when it is close to one person AND clearly closer
+    to them than to anybody else (see MATCH_DISTANCE / MATCH_MARGIN).
+    """
+    PIPELINE       = 2      # profiles saved by older versions can't be compared with this one
+    MATCH_DISTANCE = 0.30   # FaceNet512 cosine distance; DeepFace's own verify threshold
+    MATCH_MARGIN   = 0.10   # best match must beat the runner-up person by this much
+    SCAN_MIN_CONF  = 0.90   # MTCNN confidence needed to trust a face during scanning
+    ENROLL_MIN_CONF = 0.95  # stricter while enrolling: only clear samples are stored
+
     def __init__(self):
         self.detector   = cv2.CascadeClassifier(CASCADE)
         self.detector_alt     = cv2.CascadeClassifier(CASCADE_ALT)
         self.detector_profile = cv2.CascadeClassifier(CASCADE_PROFILE)
         # Local contrast fix: works with a bright window/wall behind the person
         self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        self.recognizer = None
         self.db         = load_db()
-        self.trained    = False
         self._model_ready = False
+        self._mtcnn     = None
+        # TensorFlow models are shared by the camera thread and the UI thread
+        self._infer_lock = threading.Lock()
 
-        if self.db:
-            self.trained = any("embedding" in v for v in self.db.values())
+        threading.Thread(target=self._load_models, daemon=True).start()
 
-        threading.Thread(target=self._load_deepface, daemon=True).start()
+    @property
+    def trained(self):
+        return any(self._usable(v) for v in self.db.values())
 
-    def _load_deepface(self):
+    def _usable(self, info):
+        return info.get("pipeline") == self.PIPELINE and info.get("embeddings")
+
+    def outdated_profiles(self):
+        return [v for v in self.db.values() if not self._usable(v)]
+
+    def _load_models(self):
         try:
             from deepface import DeepFace
-            dummy = np.zeros((100, 100, 3), dtype=np.uint8)
+            from mtcnn import MTCNN
+            self._mtcnn = MTCNN()
+            dummy = np.zeros((160, 160, 3), dtype=np.uint8)
+            self._mtcnn.detect_faces(dummy)
             DeepFace.represent(dummy, model_name="Facenet512",
-                            detector_backend="opencv",
-                            enforce_detection=False)
+                               detector_backend="skip", enforce_detection=False)
             self._model_ready = True
-            print("[Engine] FaceNet512 model loaded and ready")
+            print("[Engine] MTCNN + FaceNet512 loaded and ready")
         except Exception as e:
-            print(f"[Engine] DeepFace load error: {e}")
+            print(f"[Engine] Model load error: {e}")
 
     def detect(self, gray, allow_profile=False):
         """gray = raw grayscale frame. Tries the frontal cascade, then a more
@@ -260,168 +283,151 @@ class FaceEngine:
             return None
         return max(faces, key=lambda f: f[2] * f[3])
 
-    def enroll(self, label, name, usn, imgs):
-        """Returns True only when the profile was actually saved."""
-        if not self._model_ready:
-            print("[Engine] Model not ready yet — please wait")
-            return False
-        from deepface import DeepFace
-        import numpy as np
-
-        embeddings = []
-        for img in imgs:
-            try:
-                bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-                result = DeepFace.represent(bgr, model_name="Facenet512",
-                                            detector_backend="opencv",
-                                            enforce_detection=False)
-                embeddings.append(result[0]["embedding"])
-            except Exception as e:
-                print(f"[Engine] embedding error: {e}")
-
-        if not embeddings:
-            print("[Engine] Enrollment failed — no embeddings extracted")
-            return False
-
-        avg_embedding = np.mean(embeddings, axis=0).tolist()
-
-        self.db[str(label)] = {
-            "name":      name,
-            "usn":       usn.upper(),
-            "ts":        datetime.now().isoformat(),
-            "embedding": avg_embedding,
-            "embeddings": [list(map(float, e)) for e in embeddings],  # one per pose
-        }
-        save_db(self.db)
-
-        d = os.path.join(FACES_DIR, str(label))
-        os.makedirs(d, exist_ok=True)
-        for i, img in enumerate(imgs):
-            cv2.imwrite(os.path.join(d, f"{i}.jpg"), img)
-
-        self.trained = True
-        print(f"[Engine] Enrolled {name} with FaceNet512 embedding")
-        return True
-
-    def _train(self):
-        pass
+    # ── analysis ────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _profile_distance(query_emb, info):
-        """Cosine distance to the closest stored angle (older profiles only have the average)."""
-        stored = info.get("embeddings") or []
-        if "embedding" in info:
-            stored = stored + [info["embedding"]]
-        best = float("inf")
-        for emb in stored:
-            e = np.array(emb)
-            cos_sim = np.dot(query_emb, e) / (np.linalg.norm(query_emb) * np.linalg.norm(e) + 1e-9)
-            best = min(best, 1 - cos_sim)
-        return best
+    def head_pose(kp):
+        """(yaw, pitch) from MTCNN landmarks. yaw: nose offset from the eye
+        midpoint in eye-widths (0 = facing camera). pitch: how far down the
+        nose sits between eye line and mouth line (smaller = chin up)."""
+        le, re = np.array(kp["left_eye"], float), np.array(kp["right_eye"], float)
+        nose = np.array(kp["nose"], float)
+        mouth = (np.array(kp["mouth_left"], float) + np.array(kp["mouth_right"], float)) / 2
+        eye_mid = (le + re) / 2
+        yaw   = (nose[0] - eye_mid[0]) / (np.linalg.norm(re - le) + 1e-6)
+        pitch = (nose[1] - eye_mid[1]) / (mouth[1] - eye_mid[1] + 1e-6)
+        return float(yaw), float(pitch)
 
-    def predict(self, gray_face):
-        if not self.trained or not self.db or not self._model_ready:
-            return None, 100
-
-        from deepface import DeepFace
-        import numpy as np
-
-        try:
-            bgr_face = cv2.cvtColor(gray_face, cv2.COLOR_GRAY2BGR)
-            result = DeepFace.represent(bgr_face, model_name="Facenet512",
-                                        detector_backend="opencv",
-                                        enforce_detection=False)
-            query_emb = np.array(result[0]["embedding"])
-        except Exception as e:
-            print(f"[Engine] represent error: {e}")
-            return None, 100
-
-        best_info = None
-        best_dist = float("inf")
-
-        for label, info in self.db.items():
-            if "embedding" not in info:
-                continue
-            dist = self._profile_distance(query_emb, info)
-
-            if dist < best_dist:
-                best_dist = dist
-                best_info = info
-
-        THRESHOLD = 0.20
-        if best_dist < THRESHOLD:
-            return best_info, best_dist * 100
-        return None, 100
-
-    def is_duplicate_face(self, imgs, threshold=0.35):
-        """
-        Stricter duplicate check used exclusively during enrollment.
-
-        Uses a relaxed cosine-distance threshold (0.35 vs 0.20 for scanning)
-        so the same physical face is caught even when captured under different
-        lighting or angles than the stored embedding.
-
-        Strategy — majority vote across all supplied samples:
-          • Compute an embedding for every sample in imgs.
-          • For each embedding, check it against every stored profile.
-          • Count how many samples match each stored label.
-          • If ANY label gets >= 2 votes  →  declare duplicate.
-
-        Returns:
-            (True,  info_dict)  — duplicate found; info_dict is the matching profile
-            (False, None)       — no duplicate
-        """
-        if not self.trained or not self.db or not self._model_ready:
-            return False, None
-
-        from deepface import DeepFace
-        import numpy as np
-
-        match_counts = {}   # label -> int  (vote tally)
-        match_info   = {}   # label -> info dict
-
-        for img in imgs:
+    def analyze(self, frame, box, min_conf=SCAN_MIN_CONF, embed=True):
+        """Run the pipeline on one Haar box of a BGR frame.
+        Returns {"emb", "pose", "conf", "face"} or None when no clear face is there."""
+        if not self._model_ready:
+            return None
+        x, y, w, h = box
+        H, W = frame.shape[:2]
+        m = int(0.35 * max(w, h))
+        x0, y0, x1, y1 = max(0, x - m), max(0, y - m), min(W, x + w + m), min(H, y + h + m)
+        crop = frame[y0:y1, x0:x1]
+        if crop.size == 0:
+            return None
+        with self._infer_lock:
             try:
-                bgr    = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-                result = DeepFace.represent(bgr, model_name="Facenet512",
-                                            detector_backend="opencv",
-                                            enforce_detection=False)
-                query_emb = np.array(result[0]["embedding"])
+                dets = self._mtcnn.detect_faces(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
             except Exception as e:
-                print(f"[Engine] is_duplicate_face embed error: {e}")
-                continue
+                print(f"[Engine] MTCNN error: {e}")
+                return None
+        dets = [d for d in dets if d.get("confidence", 0) >= min_conf and d.get("keypoints")]
+        if not dets:
+            return None
+        det = max(dets, key=lambda d: d["box"][2] * d["box"][3])
+        kp = det["keypoints"]
+        result = {"pose": self.head_pose(kp), "conf": float(det["confidence"])}
+        if not embed:
+            return result
 
-            for label, info in self.db.items():
-                if "embedding" not in info:
-                    continue
-                dist = self._profile_distance(query_emb, info)
-                if dist < threshold:
-                    match_counts[label] = match_counts.get(label, 0) + 1
-                    match_info[label]   = info
+        # Level the eyes, then cut a square around the face box
+        (lx, ly), (rx, ry) = kp["left_eye"], kp["right_eye"]
+        angle = float(np.degrees(np.arctan2(ry - ly, rx - lx)))
+        center = ((lx + rx) / 2.0, (ly + ry) / 2.0)
+        M = cv2.getRotationMatrix2D(center, angle, 1.0)
+        rot = cv2.warpAffine(crop, M, (crop.shape[1], crop.shape[0]), borderMode=cv2.BORDER_REPLICATE)
+        bx, by, bw, bh = det["box"]
+        cx, cy = M @ np.array([bx + bw / 2.0, by + bh / 2.0, 1.0])
+        side = int(max(bw, bh) * 1.1)
+        pad = side
+        rot = cv2.copyMakeBorder(rot, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+        sx, sy = int(cx - side / 2) + pad, int(cy - side / 2) + pad
+        face = cv2.resize(rot[sy:sy + side, sx:sx + side], (160, 160))
 
-        if not match_counts:
-            return False, None
+        from deepface import DeepFace
+        with self._infer_lock:
+            try:
+                rep = DeepFace.represent(face, model_name="Facenet512",
+                                         detector_backend="skip", enforce_detection=False)
+            except Exception as e:
+                print(f"[Engine] embedding error: {e}")
+                return None
+        emb = np.array(rep[0]["embedding"], dtype=float)
+        result.update(emb=emb / (np.linalg.norm(emb) + 1e-9), face=face)
+        return result
 
-        # Label with the most matching samples
-        best_label = max(match_counts, key=lambda l: match_counts[l])
-        votes      = match_counts[best_label]
+    # ── matching ────────────────────────────────────────────────────────────
 
-        # Require at least 2 out of N samples to agree before blocking
-        if votes >= 2:
-            return True, match_info[best_label]
+    @staticmethod
+    def distance(a, b):
+        a, b = np.asarray(a, float), np.asarray(b, float)
+        return float(1 - a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9))
 
+    def _profile_distance(self, emb, info):
+        """Distance to the closest of the person's stored poses."""
+        return min(self.distance(emb, e) for e in info["embeddings"])
+
+    def rank(self, emb):
+        """[(distance, label, info)] for every usable profile, closest first."""
+        scored = [(self._profile_distance(emb, info), label, info)
+                  for label, info in self.db.items() if self._usable(info)]
+        return sorted(scored, key=lambda t: t[0])
+
+    def match(self, emb):
+        """(info, distance) when the face clearly belongs to one person, else (None, distance)."""
+        ranked = self.rank(emb)
+        if not ranked:
+            return None, 1.0
+        best_d, _, best = ranked[0]
+        runner_up = ranked[1][0] if len(ranked) > 1 else 1.0
+        if best_d < self.MATCH_DISTANCE and runner_up - best_d >= self.MATCH_MARGIN:
+            return best, best_d
+        return None, best_d
+
+    def is_duplicate_face(self, embs, threshold=0.35):
+        """Enrollment guard: (True, info) if >= 2 samples are close to one existing person."""
+        votes, infos = {}, {}
+        for emb in embs:
+            ranked = self.rank(emb)
+            if ranked and ranked[0][0] < threshold:
+                _, label, info = ranked[0]
+                votes[label] = votes.get(label, 0) + 1
+                infos[label] = info
+        if votes:
+            label = max(votes, key=votes.get)
+            if votes[label] >= 2:
+                return True, infos[label]
         return False, None
+
+    # ── storage ─────────────────────────────────────────────────────────────
+
+    def enroll(self, label, name, usn, samples):
+        """samples = analyze() results, one per pose. Returns True when saved."""
+        embs = [s["emb"] for s in samples if s and s.get("emb") is not None]
+        if len(embs) < len(samples) or not embs:
+            print("[Engine] Enrollment failed — missing embeddings")
+            return False
+        usn = usn.upper()
+        # Replace an older-format profile for the same USN
+        for old in [k for k, v in self.db.items() if v.get("usn", "").upper() == usn]:
+            self.delete(old)
+        self.db[str(label)] = {
+            "name":       name,
+            "usn":        usn,
+            "ts":         datetime.now().isoformat(),
+            "pipeline":   self.PIPELINE,
+            "embedding":  np.mean(embs, axis=0).tolist(),
+            "embeddings": [list(map(float, e)) for e in embs],  # one per pose
+        }
+        save_db(self.db)
+        d = os.path.join(FACES_DIR, str(label))
+        os.makedirs(d, exist_ok=True)
+        for i, s in enumerate(samples):
+            cv2.imwrite(os.path.join(d, f"{i}.jpg"), s["face"])
+        print(f"[Engine] Enrolled {name} ({len(embs)} poses)")
+        return True
 
     def delete(self, ls):
         import shutil
         d=os.path.join(FACES_DIR,ls)
         if os.path.exists(d): shutil.rmtree(d)
         self.db.pop(ls,None); save_db(self.db)
-        has_faces=any(os.path.isdir(os.path.join(FACES_DIR,x)) for x in os.listdir(FACES_DIR))
-        if has_faces: self._train()
-        else:
-            self.trained=False
-            if os.path.exists(MODEL_FILE): os.remove(MODEL_FILE)
+        if os.path.exists(MODEL_FILE) and not self.db: os.remove(MODEL_FILE)
 
 
 class App:
@@ -431,6 +437,12 @@ class App:
     _RESET_DELAY    = 4   # seconds after result shown before auto-reset
     _API_RETRIES    = 3   # retry API this many times before giving up
     _HOLD_SECONDS   = 0.6 # keep showing a face box this long after a missed detection
+    _CONFIRM_RECOGNITIONS = 3    # same person this many times in a row on one face before acting
+    _RECOGNIZE_EVERY      = 0.25 # seconds between recognitions of the same face
+    _TRACK_TIMEOUT        = 1.0  # forget a face this long after it leaves the frame
+    _POSE_YAW   = 0.12   # head turn needed vs the straight sample (nose offset, in eye-widths)
+    _POSE_PITCH = 0.07   # chin up/down needed vs the straight sample
+    _POSE_MAX_YAW = 0.75 # beyond this the face is too side-on to recognise well
     # Guided enrollment: one pose per sample so the profile covers several angles
     _POSES = ("LOOK STRAIGHT AT THE CAMERA",
               "TURN HEAD SLIGHTLY LEFT",
@@ -461,6 +473,12 @@ class App:
         self._det_faces      = []
         self._held_faces     = []
         self._held_until     = 0.0
+        self._tracks         = []      # scan: one entry per face on screen
+        self._next_track_id  = 0
+        self._pose_hint      = ("", (0, 204, 255))   # enrollment live feedback
+        self._pose_hint_at   = 0.0
+        self._pose_base      = (0.0, 0.0)  # yaw/pitch of the "straight" sample
+        self._pose_dir       = {}          # sample index -> which way the head moved
         self._frame_lock     = threading.Lock()
         self._det_lock       = threading.Lock()
 
@@ -497,6 +515,11 @@ class App:
         else:
             self._set_stat("AI MODEL READY", "ok")
             self._log("FaceNet512 model loaded — ready to enroll/scan", "ok")
+            old = self.engine.outdated_profiles()
+            if old:
+                self._log(f"{len(old)} profile(s) were enrolled with the old, less accurate "
+                          "method and are ignored while scanning — enroll them again: "
+                          + ", ".join(v.get("usn", "?") for v in old), "hi")
 
     def _connect_api(self):
         """Sign in to WasteWiseWeb in the background so the first scan is fast."""
@@ -707,6 +730,14 @@ class App:
                 if len(self.buf) < 5:
                     put_text(display,f"NEXT: {self._POSES[len(self.buf)]}",
                                 (10,h-34),cv2.FONT_HERSHEY_PLAIN,1.2,(0,204,255),2)
+                    if largest is not None and time.time() - self._pose_hint_at > 0.3:
+                        self._pose_hint_at = time.time()
+                        r = self.engine.analyze(frame, largest, min_conf=FaceEngine.ENROLL_MIN_CONF, embed=False)
+                        self._pose_hint = (("FACE NOT CLEAR - LOOK AT THE CAMERA", (0, 130, 255)) if r is None
+                                           else self._pose_feedback(len(self.buf), r["pose"]))
+                    if largest is not None and self._pose_hint[0]:
+                        put_text(display, self._pose_hint[0], (10, 26),
+                                 cv2.FONT_HERSHEY_PLAIN, 1.3, self._pose_hint[1], 2)
                 put_text(display,f"SAMPLES: {len(self.buf)}/5",
                             (10,h-14),cv2.FONT_HERSHEY_PLAIN,1.0,(0,180,80),1)
 
@@ -716,23 +747,37 @@ class App:
                 cv2.line(display,(0,t),(w,t),(0,255,136),1)
 
                 now = time.time()
+                tracks = self._update_tracks(all_faces, now)
 
-                # Track which USNs are visible this frame so we can reset votes
-                # for anyone who left the frame
-                seen_usns_this_frame = set()
+                # Re-recognise each face on its own schedule (newest result last)
+                for tr in tracks:
+                    if tr["seen"] == now and now - tr["last_rec"] >= self._RECOGNIZE_EVERY:
+                        tr["last_rec"] = now
+                        r = self.engine.analyze(frame, tr["box"])
+                        info, dist = (self.engine.match(r["emb"]) if r else (None, 1.0))
+                        tr["hist"].append(info["usn"] if info else None)
+                        tr["hist"] = tr["hist"][-self._CONFIRM_RECOGNITIONS:]
+                        if info: tr["info"], tr["dist"] = info, dist
+                        n = self._CONFIRM_RECOGNITIONS
+                        if len(tr["hist"]) == n and tr["hist"][0] and len(set(tr["hist"])) == 1:
+                            tr["usn"] = tr["hist"][0]          # confirmed
+                        elif tr["usn"] and tr["hist"].count(tr["usn"]) == 0:
+                            tr["usn"] = None                   # lost them: re-confirm from scratch
 
-                for (fx,fy,fw,fh) in all_faces:
-                    face_gray = gray[fy:fy+fh, fx:fx+fw]
-                    info, conf = self.engine.predict(face_gray)
+                # One person can only be in one place: if two faces confirm as the
+                # same USN, neither is trusted until it resolves
+                confirmed = [tr["usn"] for tr in tracks if tr["usn"] and tr["seen"] == now]
+                clashing  = {u for u in confirmed if confirmed.count(u) > 1}
+
+                for tr in tracks:
+                    if tr["seen"] != now:
+                        continue
+                    fx, fy, fw, fh = tr["box"]
+                    key  = tr["usn"] if tr["usn"] not in clashing else None
+                    info = tr["info"] if key else None
 
                     if info:
-                        key = info['usn']
-                        seen_usns_this_frame.add(key)
-
-                        self._vote_counts[key] = self._vote_counts.get(key, 0) + 1
-                        votes  = self._vote_counts[key]
-                        needed = self._CONFIRM_FRAMES
-
+                        conf = tr["dist"] * 100
                         access_result = self._access_cache.get(key)
 
                         # Choose box colour based on access state
@@ -740,10 +785,8 @@ class App:
                             col = (0, 255, 136)
                         elif access_result is False:
                             col = (50, 50, 255)
-                        elif votes >= needed:
-                            col = (0, 255, 136)
                         else:
-                            col = (0, 200, 200)
+                            col = (0, 255, 136)
 
                         cv2.rectangle(display,(fx,fy),(fx+fw,fy+fh),col,2)
                         ov=display.copy()
@@ -752,59 +795,57 @@ class App:
                         put_text(display,info['name'],
                                     (fx,fy-22),cv2.FONT_HERSHEY_PLAIN,1.2,col,1)
 
-                        if votes < needed:
-                            bar_w = int((fw * votes) / needed)
-                            cv2.rectangle(display,(fx,fy+fh+4),(fx+bar_w,fy+fh+10),(0,255,136),-1)
-                            cv2.rectangle(display,(fx,fy+fh+4),(fx+fw,fy+fh+10),(0,100,50),1)
-                            put_text(display,f"CONFIRMING... {votes}/{needed}",
-                                        (fx,fy-8),cv2.FONT_HERSHEY_PLAIN,0.9,(0,200,200),1)
+                        if access_result is True:
+                            status_text = f"ACCESS GRANTED — {int(100-conf)}% MATCH"
+                            status_col  = (0, 255, 136)
+                        elif access_result is False:
+                            status_text = ("ACCESS DENIED — MEAL NOT BOOKED"
+                                           if self._deny_reason.get(key) == "not_booked"
+                                           else "ACCESS DENIED")
+                            status_col  = (50, 50, 255)
                         else:
-                            if access_result is True:
-                                status_text = f"ACCESS GRANTED — {int(100-conf)}% MATCH"
-                                status_col  = (0, 255, 136)
-                            elif access_result is False:
-                                status_text = ("ACCESS DENIED — MEAL NOT BOOKED"
-                                               if self._deny_reason.get(key) == "not_booked"
-                                               else "ACCESS DENIED")
-                                status_col  = (50, 50, 255)
-                            else:
-                                status_text = "CHECKING BOOKING..."
-                                status_col  = (0, 255, 136)
+                            status_text = "CHECKING BOOKING..."
+                            status_col  = (0, 255, 136)
 
-                            put_text(display, status_text,
-                                        (fx,fy-8),cv2.FONT_HERSHEY_PLAIN,1.0,status_col,1)
+                        put_text(display, status_text,
+                                    (fx,fy-8),cv2.FONT_HERSHEY_PLAIN,1.0,status_col,1)
 
-                            # ── Per-person cooldown check ──
-                            last_time = self._last_scan_time.get(key, 0)
-                            cooldown_ok = (now - last_time) > self._SCAN_COOLDOWN
+                        # ── Per-person cooldown check ──
+                        last_time = self._last_scan_time.get(key, 0)
+                        cooldown_ok = (now - last_time) > self._SCAN_COOLDOWN
 
-                            # ── Per-person processing lock (not global) ──
+                        # ── Per-person processing lock (not global) ──
+                        with self._processing_lock:
+                            already_processing = key in self._processing_usns
+
+                        if (key not in self.greeted_session
+                                and cooldown_ok
+                                and not already_processing):
+
                             with self._processing_lock:
-                                already_processing = key in self._processing_usns
+                                self._processing_usns.add(key)
 
-                            if (key not in self.greeted_session
-                                    and cooldown_ok
-                                    and not already_processing):
+                            self.greeted_session.add(key)
+                            self._last_scan_time[key] = now
+                            # Fire API + greet for THIS person independently
+                            self.root.after(0, lambda i=info: self._notify_and_greet(i))
 
-                                with self._processing_lock:
-                                    self._processing_usns.add(key)
-
-                                self.greeted_session.add(key)
-                                self._last_scan_time[key] = now
-                                self._vote_counts[key]    = 0
-                                # Fire API + greet for THIS person independently
-                                self.root.after(0, lambda i=info: self._notify_and_greet(i))
+                    elif tr["hist"] and any(tr["hist"]):
+                        # Recognised at least once but not yet confirmed: no name shown
+                        votes  = len(tr["hist"]) if len(set(tr["hist"])) == 1 else 0
+                        needed = self._CONFIRM_RECOGNITIONS
+                        cv2.rectangle(display,(fx,fy),(fx+fw,fy+fh),(0,200,200),2)
+                        bar_w = int((fw * votes) / needed)
+                        cv2.rectangle(display,(fx,fy+fh+4),(fx+bar_w,fy+fh+10),(0,255,136),-1)
+                        cv2.rectangle(display,(fx,fy+fh+4),(fx+fw,fy+fh+10),(0,100,50),1)
+                        put_text(display,f"CONFIRMING... {votes}/{needed}",
+                                    (fx,fy-8),cv2.FONT_HERSHEY_PLAIN,0.9,(0,200,200),1)
 
                     else:
                         # Unknown face
                         cv2.rectangle(display,(fx,fy),(fx+fw,fy+fh),(0,130,130),2)
                         put_text(display,"UNKNOWN",(fx,fy-8),
                                     cv2.FONT_HERSHEY_PLAIN,1.1,(0,130,130),1)
-
-                # ── Reset vote counts only for USNs that left the frame ──
-                for usn in list(self._vote_counts.keys()):
-                    if usn not in seen_usns_this_frame:
-                        self._vote_counts[usn] = 0
 
                 face_count = len(all_faces)
                 if face_count:
@@ -838,6 +879,62 @@ class App:
                 self._det_faces    = all_faces
 
             time.sleep(0.03)
+
+    @staticmethod
+    def _iou(a, b):
+        ax, ay, aw, ah = a; bx, by, bw, bh = b
+        ix = max(0, min(ax + aw, bx + bw) - max(ax, bx))
+        iy = max(0, min(ay + ah, by + bh) - max(ay, by))
+        inter = ix * iy
+        return inter / float(aw * ah + bw * bh - inter + 1e-6)
+
+    def _update_tracks(self, faces, now):
+        """Follow each face between frames so recognitions of one person are
+        never mixed with another person's (votes are per face, not per name)."""
+        for tr in self._tracks:
+            tr["matched"] = False
+        for box in sorted(faces, key=lambda f: -f[2] * f[3]):
+            best = max((t for t in self._tracks if not t["matched"]),
+                       key=lambda t: self._iou(t["box"], box), default=None)
+            if best is not None and self._iou(best["box"], box) > 0.3:
+                best.update(box=box, seen=now, matched=True)
+            else:
+                self._next_track_id += 1
+                self._tracks.append({"id": self._next_track_id, "box": box, "seen": now,
+                                     "matched": True, "last_rec": 0.0, "hist": [],
+                                     "usn": None, "info": None, "dist": 1.0})
+        self._tracks = [t for t in self._tracks if now - t["seen"] <= self._TRACK_TIMEOUT]
+        return self._tracks
+
+    def _pose_feedback(self, n, pose):
+        """(message, colour) telling the person whether sample n's pose is right."""
+        ok, warn = (0, 255, 136), (0, 204, 255)
+        yaw, pitch = pose
+        if n == 0:
+            return (("STRAIGHT - PRESS CAPTURE", ok) if abs(yaw) < 0.15
+                    else ("FACE THE CAMERA DIRECTLY", warn))
+        y0, p0 = self._pose_base
+        dy, dp = yaw - y0, pitch - p0
+        if abs(dy) > self._POSE_MAX_YAW:
+            return ("TOO FAR - TURN BACK A LITTLE", warn)
+        if n == 1:
+            return (("LEFT - PRESS CAPTURE", ok) if abs(dy) >= self._POSE_YAW
+                    else ("TURN MORE TO YOUR LEFT", warn))
+        if n == 2:
+            # must be the opposite side from the "left" sample
+            if dy * self._pose_dir[1] < 0 and abs(dy) >= self._POSE_YAW:
+                return ("RIGHT - PRESS CAPTURE", ok)
+            return ("TURN THE OTHER WAY - TO YOUR RIGHT" if dy * self._pose_dir[1] > 0
+                    else "TURN MORE TO YOUR RIGHT", warn)
+        if abs(dy) > 0.25:
+            return ("FACE FORWARD, THEN TILT", warn)
+        if n == 3:
+            return (("UP - PRESS CAPTURE", ok) if abs(dp) >= self._POSE_PITCH
+                    else ("TILT CHIN MORE UP", warn))
+        if dp * self._pose_dir[3] < 0 and abs(dp) >= self._POSE_PITCH:
+            return ("DOWN - PRESS CAPTURE", ok)
+        return ("TILT THE OTHER WAY - CHIN DOWN" if dp * self._pose_dir[3] > 0
+                else "TILT CHIN MORE DOWN", warn)
 
     def _tick_greet_queue(self):
         """Advance greeting overlay queue — show next greeting when current expires."""
@@ -1001,11 +1098,32 @@ class App:
         largest = self.engine.largest_face(faces)
         if largest is None: self._log("No face detected","err"); return
         x,y,fw,fh = largest
+        n = len(self.buf)
 
-        gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
-        gray=cv2.equalizeHist(gray)
-        crop=cv2.resize(gray[y:y+fh,x:x+fw],(150,150))
-        self.buf.append(crop)
+        def refuse(msg):
+            self._log(msg, "hi"); self._set_stat(msg.upper(), "hi")
+            beep_click(); speak(msg)
+
+        sample = self.engine.analyze(frame, largest, min_conf=FaceEngine.ENROLL_MIN_CONF)
+        if sample is None:
+            refuse("Face not clear. Look at the camera in good light"); return
+
+        # ── The pose asked for must actually be the pose captured ──
+        hint, col = self._pose_feedback(n, sample["pose"])
+        if col != (0, 255, 136):
+            refuse(f"Pose not matched: {hint.lower()}"); return
+
+        # ── Every sample must be the same person as the first one ──
+        if n and self.engine.distance(sample["emb"], self.buf[0]["emb"]) > 0.5:
+            refuse("This looks like a different person. Same person for all 5 samples"); return
+
+        yaw, pitch = sample["pose"]
+        if n == 0:
+            self._pose_base = (yaw, pitch); self._pose_dir = {}
+        else:
+            y0, p0 = self._pose_base
+            self._pose_dir[n] = np.sign(yaw - y0) if n <= 2 else np.sign(pitch - p0)
+        self.buf.append(sample)
 
         try:
             tc=cv2.resize(cv2.cvtColor(frame[y:y+fh,x:x+fw],cv2.COLOR_BGR2RGB),(52,52))
@@ -1035,9 +1153,9 @@ class App:
         if len(self.buf) < 5:
             self._log("Capture 5 face samples before saving", "err"); return
 
-        # ── Duplicate USN check ──
+        # ── Duplicate USN check (old-format profiles may be re-enrolled over) ──
         for label, info in self.engine.db.items():
-            if info.get('usn', '').upper() == usn:
+            if info.get('usn', '').upper() == usn and self.engine._usable(info):
                 self._log(f"USN {usn} already enrolled as {info['name']}. Delete existing profile first.", "err")
                 self._queue_greet("DUPLICATE USN BLOCKED", f"{info['name']} | {usn} already registered", (255,100,0))
                 self._set_stat(f"DUPLICATE USN: {usn}", "err")
@@ -1047,10 +1165,10 @@ class App:
 
         # ── Duplicate face check (majority-vote, relaxed threshold) ──
         # Uses is_duplicate_face() with threshold=0.35 — more lenient than the
-        # real-time scan threshold of 0.20 — so the same physical face is caught
+        # real-time scan threshold of 0.30 — so the same physical face is caught
         # even when re-captured under different lighting or angles.
         if self.engine.trained:
-            is_dup, dup_info = self.engine.is_duplicate_face(self.buf)
+            is_dup, dup_info = self.engine.is_duplicate_face([b["emb"] for b in self.buf])
             if is_dup:
                 self._log(
                     f"Face already registered as {dup_info['name']} [{dup_info['usn']}].",
@@ -1113,6 +1231,7 @@ class App:
         self.name_v.set("")
         self.usn_v.set("")
         self.buf = []
+        self._pose_base, self._pose_dir = (0.0, 0.0), {}
         for lb in self.thumbs:
             lb.destroy()
         self.thumbs = []
@@ -1121,7 +1240,9 @@ class App:
 
     def _toggle_scan(self):
         if not self.scanning:
-            if not self.engine.db: self._log("No profiles enrolled yet","err"); return
+            if not self.engine.trained:
+                self._log("No usable profiles yet — enroll (or re-enroll) people first","err"); return
+            self._tracks          = []
             self.scanning         = True
             self._access_cache    = {}
             self._deny_reason     = {}
