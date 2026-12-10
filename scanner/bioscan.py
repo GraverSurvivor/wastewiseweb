@@ -758,12 +758,16 @@ class App:
                         info, dist = (self.engine.match(r["emb"]) if r else (None, 1.0))
                         tr["hist"].append(info["usn"] if info else None)
                         tr["hist"] = tr["hist"][-self._CONFIRM_RECOGNITIONS:]
-                        if info: tr["info"], tr["dist"] = info, dist
                         n = self._CONFIRM_RECOGNITIONS
                         if len(tr["hist"]) == n and tr["hist"][0] and len(set(tr["hist"])) == 1:
                             tr["usn"] = tr["hist"][0]          # confirmed
-                        elif tr["usn"] and tr["hist"].count(tr["usn"]) == 0:
-                            tr["usn"] = None                   # lost them: re-confirm from scratch
+                            tr["info"], tr["dist"] = info, dist
+                        elif tr["usn"] and (
+                                (info and info["usn"] != tr["usn"])           # now looks like someone else
+                                or tr["hist"].count(tr["usn"]) < len(tr["hist"]) - 1):  # 2+ misses
+                            tr["usn"], tr["info"] = None, None  # lost them: re-confirm from scratch
+                        elif tr["usn"] and info:
+                            tr["dist"] = dist                   # same person again: refresh score
 
                 # One person can only be in one place: if two faces confirm as the
                 # same USN, neither is trusted until it resolves
