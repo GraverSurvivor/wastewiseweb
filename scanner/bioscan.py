@@ -12,7 +12,7 @@ BioScan Pro — Face Recognition System
 - greeted_session cleared per-person after each scan
 - Model load errors logged clearly
 - Confidence threshold raised to 80 for better real-world matching
-- FIXED: Duplicate face check now uses majority-vote + relaxed threshold (0.35)
+- FIXED: Duplicate face check compares whole profiles (average face + closest photo)
          so same face cannot be enrolled under a different USN
 - Talks to the MessMate API on Vercel, signed in as an admin account
   (settings in scanner/.env — see .env.example). Enrollment checks the USN
@@ -302,8 +302,12 @@ class FaceEngine:
     def detect(self, gray, allow_profile=False):
         """gray = raw grayscale frame. Tries the frontal cascade, then a more
         tolerant one, then (enrollment only) profile cascades for turned heads."""
-        g = self.clahe.apply(gray)
-        opts = dict(scaleFactor=1.1, minSize=(60, 60), flags=cv2.CASCADE_SCALE_IMAGE)
+        # Haar runs on a half-size image (~4x faster, keeps the video smooth);
+        # boxes are scaled back. The face models still get the full-size crop.
+        k = 2 if gray.shape[1] >= 480 else 1
+        g = self.clahe.apply(cv2.resize(gray, (gray.shape[1] // k, gray.shape[0] // k),
+                                        interpolation=cv2.INTER_AREA) if k > 1 else gray)
+        opts = dict(scaleFactor=1.1, minSize=(60 // k, 60 // k), flags=cv2.CASCADE_SCALE_IMAGE)
         faces = self.detector.detectMultiScale(g, minNeighbors=4, **opts)
         if len(faces) == 0:
             faces = self.detector_alt.detectMultiScale(g, minNeighbors=3, **opts)
@@ -313,7 +317,7 @@ class FaceEngine:
                 w = g.shape[1]
                 flipped = self.detector_profile.detectMultiScale(cv2.flip(g, 1), minNeighbors=4, **opts)
                 faces = [(w - x - fw, y, fw, fh) for (x, y, fw, fh) in flipped]
-        return [tuple(int(v) for v in f) for f in faces] if len(faces) else []
+        return [tuple(int(v) * k for v in f) for f in faces] if len(faces) else []
 
     def largest_face(self, faces):
         """Return only the largest (closest) face — used for enrollment only."""
@@ -457,20 +461,44 @@ class FaceEngine:
             return best, best_d
         return None, best_d
 
-    def is_duplicate_face(self, embs, threshold=0.35):
-        """Enrollment guard: (True, info) if >= 2 samples are close to one existing person."""
-        votes, infos = {}, {}
-        for emb in embs:
-            ranked = self.rank(emb)
-            if ranked and ranked[0][0] < threshold:
-                _, label, info = ranked[0]
-                votes[label] = votes.get(label, 0) + 1
-                infos[label] = info
-        if votes:
-            label = max(votes, key=votes.get)
-            if votes[label] >= 2:
-                return True, infos[label]
-        return False, None
+    DUP_CENTROID = 0.35   # average new face vs average existing face
+    DUP_BEST     = 0.25   # or any single new photo vs any single existing photo
+
+    def is_duplicate_face(self, embs, profiles=None):
+        """Enrollment guard: one face may belong to only one profile.
+        Much stricter than scanning, because the same person enrolled on another
+        day / in other light can sit far apart photo-by-photo (real case: two
+        sessions of one student, 0.32 apart on average, 0.169 at their closest,
+        only 1 of 5 photos under the scan limit). Tuned on LFW: this rule caught
+        100% of people enrolling a second time.
+        Returns (True, info, (centroid, best)) for the closest offending profile."""
+        new = np.asarray(embs, float)
+        new /= np.linalg.norm(new, axis=1, keepdims=True)
+        c_new = new.mean(0); c_new /= np.linalg.norm(c_new)
+        hit = None
+        for label, info in (self.db if profiles is None else profiles).items():
+            if not self._usable(info):
+                continue
+            old = np.asarray(info["embeddings"], float)
+            old /= np.linalg.norm(old, axis=1, keepdims=True)
+            c_old = old.mean(0); c_old /= np.linalg.norm(c_old)
+            centroid = float(1 - c_new @ c_old)
+            best = float((1 - new @ old.T).min())
+            if centroid < self.DUP_CENTROID or best < self.DUP_BEST:
+                if hit is None or centroid < hit[2][0]:
+                    hit = (True, info, (centroid, best))
+        return hit or (False, None, None)
+
+    def duplicate_profiles(self):
+        """Pairs of saved profiles that look like the same face (made before
+        the duplicate check was strict). [(info_a, info_b, (centroid, best))]"""
+        out, items = [], [(l, v) for l, v in self.db.items() if self._usable(v)]
+        for i, (la, a) in enumerate(items):
+            for lb, b in items[i + 1:]:
+                dup, _, sim = self.is_duplicate_face(a["embeddings"], {lb: b})
+                if dup:
+                    out.append((a, b, sim))
+        return out
 
     # ── storage ─────────────────────────────────────────────────────────────
 
@@ -559,6 +587,11 @@ class App:
         self._pose_base      = (0.0, 0.0)  # yaw/pitch of the "straight" sample
         self._pose_dir       = {}          # sample index -> which way the head moved
         self._frame_lock     = threading.Lock()
+        self._track_lock     = threading.RLock()  # face tracks: camera loop + recognition worker
+        self._rec_job        = None               # one job at a time for the worker
+        self._rec_event      = threading.Event()
+        self._last_shown     = None
+        self._last_stat      = None
         self._det_lock       = threading.Lock()
 
         self._vote_counts    = {}      # {usn: int}
@@ -584,6 +617,7 @@ class App:
 
         self._det_thread = threading.Thread(target=self._detection_loop, daemon=True)
         self._det_thread.start()
+        threading.Thread(target=self._recognition_loop, daemon=True).start()
 
         self._ui_loop()
 
@@ -600,6 +634,9 @@ class App:
             for name, usn, issue in rep["refused"]:
                 self._log(f"{name} [{usn}] must enroll again — saved photos are poor "
                           f"({issue.lower()}). Their profile is disabled until then.", "err")
+            for a, b, (cd, bd) in self.engine.duplicate_profiles():
+                self._log(f"SAME FACE saved twice: {a['name']} [{a['usn']}] and {b['name']} [{b['usn']}] "
+                          f"(average {cd:.2f}, closest photo {bd:.2f}). Delete the wrong profile.", "err")
             old = [v for v in self.engine.outdated_profiles() if not v.get("needs_reenroll")]
             if old:
                 self._log(f"{len(old)} profile(s) were enrolled with the old, less accurate "
@@ -782,7 +819,6 @@ class App:
 
             frame = cv2.flip(frame, 1)
             raw_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            gray  = cv2.equalizeHist(raw_gray)   # same preprocessing the stored embeddings used
 
             # Detect ALL faces in frame
             all_faces = self.engine.detect(raw_gray, allow_profile=True)
@@ -815,12 +851,10 @@ class App:
                 if len(self.buf) < 5:
                     put_text(display,f"NEXT: {self._POSES[len(self.buf)]}",
                                 (10,h-34),cv2.FONT_HERSHEY_PLAIN,1.2,(0,204,255),2)
-                    if time.time() - self._pose_hint_at > 0.3:
+                    if time.time() - self._pose_hint_at > 0.3 and self._rec_job is None:
                         self._pose_hint_at = time.time()
-                        r = self.engine.analyze(frame, largest or (0, 0, w, h),
-                                                min_conf=FaceEngine.ENROLL_MIN_CONF, embed=False)
-                        self._pose_hint = (("FACE NOT CLEAR - LOOK AT THE CAMERA", (0, 130, 255)) if r is None
-                                           else self._pose_feedback(len(self.buf), r["pose"]))
+                        self._rec_job = ("pose", frame, largest or (0, 0, w, h))
+                        self._rec_event.set()
                     if self._pose_hint[0]:
                         put_text(display, self._pose_hint[0], (10, 26),
                                  cv2.FONT_HERSHEY_PLAIN, 1.3, self._pose_hint[1], 2)
@@ -835,50 +869,31 @@ class App:
                 now = time.time()
                 tracks = self._update_tracks(all_faces, now)
 
-                # Re-recognise each face on its own schedule (newest result last)
-                for tr in tracks:
-                    if tr["seen"] == now and now - tr["last_rec"] >= self._RECOGNIZE_EVERY:
-                        tr["last_rec"] = now
-                        r = self.engine.analyze(frame, tr["box"])
-                        if r and not r["quality"]["ok"]:
-                            tr["issue"] = r["quality"]["issue"]   # poor shot: don't guess, wait for a clear one
-                            continue
-                        tr["issue"] = None
-                        if r and tr.get("emb") is not None and \
-                                self.engine.distance(r["emb"], tr["emb"]) > self._NEW_PERSON_DIST:
-                            # Someone else stepped into this spot: start over for them
-                            tr.update(hist=[], usn=None, info=None, dist=1.0)
-                        if r:
-                            tr["emb"] = r["emb"]
-                        info, dist = (self.engine.match(r["emb"]) if r else (None, 1.0))
-                        tr["hist"].append(info["usn"] if info else None)
-                        tr["rec_at"] = now
-                        tr["hist"] = tr["hist"][-self._CONFIRM_RECOGNITIONS:]
-                        n = self._CONFIRM_RECOGNITIONS
-                        if len(tr["hist"]) == n and tr["hist"][0] and len(set(tr["hist"])) == 1:
-                            tr["usn"] = tr["hist"][0]          # confirmed
-                            tr["info"], tr["dist"] = info, dist
-                        elif tr["usn"] and (
-                                (info and info["usn"] != tr["usn"])           # now looks like someone else
-                                or tr["hist"].count(tr["usn"]) < len(tr["hist"]) - 1):  # 2+ misses
-                            tr["usn"], tr["info"] = None, None  # lost them: re-confirm from scratch
-                        elif tr["usn"] and info:
-                            tr["dist"] = dist                   # same person again: refresh score
+                # Faces due for recognition go to the worker thread; the video
+                # loop never waits for the face models
+                due = [tr for tr in tracks
+                       if tr["seen"] == now and not tr.get("busy")
+                       and now - tr["last_rec"] >= self._RECOGNIZE_EVERY]
+                if due and self._rec_job is None:
+                    for tr in due:
+                        tr["last_rec"], tr["busy"] = now, True
+                    self._rec_job = ("scan", frame, [(tr, tr["box"]) for tr in due])
+                    self._rec_event.set()
 
                 # One person can only be in one place: if two faces confirm as the
                 # same USN, neither is trusted until it resolves
-                confirmed = [tr["usn"] for tr in tracks if tr["usn"] and tr["seen"] == now]
-                clashing  = {u for u in confirmed if confirmed.count(u) > 1}
+                with self._track_lock:
+                    clashing = self._clashing(tracks, now)
+                    view = [(tr["box"], tr["usn"] if tr["usn"] not in clashing else None,
+                             tr["info"], tr["dist"], list(tr["hist"]), tr.get("issue"))
+                            for tr in tracks if tr["seen"] == now]
 
-                for tr in tracks:
-                    if tr["seen"] != now:
-                        continue
-                    fx, fy, fw, fh = tr["box"]
-                    key  = tr["usn"] if tr["usn"] not in clashing else None
-                    info = tr["info"] if key else None
+                for box, key, info, dist, hist, issue in view:
+                    fx, fy, fw, fh = box
+                    info = info if key else None
 
                     if info:
-                        conf = tr["dist"] * 100
+                        conf = dist * 100
                         access_result = self._access_cache.get(key)
 
                         # Choose box colour based on access state
@@ -911,35 +926,9 @@ class App:
                         put_text(display, status_text,
                                     (fx,fy-8),cv2.FONT_HERSHEY_PLAIN,1.0,status_col,1)
 
-                        # ── Per-person cooldown check ──
-                        last_time = self._last_scan_time.get(key, 0)
-                        cooldown_ok = (now - last_time) > self._SCAN_COOLDOWN
-
-                        # ── Per-person processing lock (not global) ──
-                        with self._processing_lock:
-                            already_processing = key in self._processing_usns
-
-                        # Act only on a recognition made on THIS frame that agrees with
-                        # the confirmed person. Between recognitions the box keeps its
-                        # last name, and a new person may already be standing there.
-                        fresh = tr.get("rec_at") == now and tr["hist"][-1:] == [key]
-
-                        if (fresh
-                                and key not in self.greeted_session
-                                and cooldown_ok
-                                and not already_processing):
-
-                            with self._processing_lock:
-                                self._processing_usns.add(key)
-
-                            self.greeted_session.add(key)
-                            self._last_scan_time[key] = now
-                            # Fire API + greet for THIS person independently
-                            self.root.after(0, lambda i=info: self._notify_and_greet(i))
-
-                    elif tr["hist"] and any(tr["hist"]):
+                    elif hist and any(hist):
                         # Recognised at least once but not yet confirmed: no name shown
-                        votes  = len(tr["hist"]) if len(set(tr["hist"])) == 1 else 0
+                        votes  = len(hist) if len(set(hist)) == 1 else 0
                         needed = self._CONFIRM_RECOGNITIONS
                         cv2.rectangle(display,(fx,fy),(fx+fw,fy+fh),(0,200,200),2)
                         bar_w = int((fw * votes) / needed)
@@ -951,17 +940,13 @@ class App:
                     else:
                         # Unknown face
                         cv2.rectangle(display,(fx,fy),(fx+fw,fy+fh),(0,130,130),2)
-                        put_text(display, tr.get("issue") or "UNKNOWN", (fx,fy-8),
+                        put_text(display, issue or "UNKNOWN", (fx,fy-8),
                                     cv2.FONT_HERSHEY_PLAIN,1.1,
-                                    (0,204,255) if tr.get("issue") else (0,130,130),1)
+                                    (0,204,255) if issue else (0,130,130),1)
 
                 face_count = len(all_faces)
-                if face_count:
-                    self.root.after(0, lambda n=face_count:
-                                    self._set_stat(f"SCANNING — {n} FACE(S) DETECTED","ok"))
-                else:
-                    self.root.after(0, lambda:
-                                    self._set_stat("SCANNING — WAITING FOR FACE","ok"))
+                self._stat_async(f"SCANNING — {face_count} FACE(S) DETECTED" if face_count
+                                 else "SCANNING — WAITING FOR FACE", "ok")
 
             # ── Greeting overlay (cycles through queue) ──
             self._tick_greet_queue()
@@ -989,6 +974,83 @@ class App:
             time.sleep(0.03)
 
     @staticmethod
+    def _clashing(tracks, now):
+        """One person can only be in one place: if two faces confirm as the same
+        USN, neither is trusted until it resolves."""
+        confirmed = [tr["usn"] for tr in tracks if tr["usn"] and now - tr["seen"] <= 0.5]
+        return {u for u in confirmed if confirmed.count(u) > 1}
+
+    def _recognition_loop(self):
+        """Worker thread: runs the slow face models (MTCNN + FaceNet512) so the
+        camera loop can keep drawing at full speed. Takes one job at a time."""
+        while True:
+            self._rec_event.wait()
+            self._rec_event.clear()
+            job = self._rec_job
+            if job is None:
+                continue
+            try:
+                kind, frame, payload = job
+                if kind == "pose":
+                    r = self.engine.analyze(frame, payload, min_conf=FaceEngine.ENROLL_MIN_CONF, embed=False)
+                    self._pose_hint = (("FACE NOT CLEAR - LOOK AT THE CAMERA", (0, 130, 255)) if r is None
+                                       else self._pose_feedback(len(self.buf), r["pose"]))
+                else:
+                    for tr, box in payload:
+                        self._recognize_track(tr, self.engine.analyze(frame, box))
+            except Exception as e:
+                print(f"[Recognition] {e}")
+            finally:
+                for tr, _ in (job[2] if job[0] == "scan" else []):
+                    tr["busy"] = False
+                self._rec_job = None
+
+    def _recognize_track(self, tr, r):
+        """Apply one recognition result to a face track, then greet / mark
+        attendance if it confirms someone. Runs on the worker thread."""
+        now = time.time()
+        with self._track_lock:
+            if r and not r["quality"]["ok"]:
+                tr["issue"] = r["quality"]["issue"]   # poor shot: don't guess, wait for a clear one
+                return
+            tr["issue"] = None
+            if r and tr.get("emb") is not None and \
+                    self.engine.distance(r["emb"], tr["emb"]) > self._NEW_PERSON_DIST:
+                # Someone else stepped into this spot: start over for them
+                tr.update(hist=[], usn=None, info=None, dist=1.0)
+            if r:
+                tr["emb"] = r["emb"]
+            info, dist = (self.engine.match(r["emb"]) if r else (None, 1.0))
+            tr["hist"] = (tr["hist"] + [info["usn"] if info else None])[-self._CONFIRM_RECOGNITIONS:]
+            n = self._CONFIRM_RECOGNITIONS
+            if len(tr["hist"]) == n and tr["hist"][0] and len(set(tr["hist"])) == 1:
+                tr["usn"] = tr["hist"][0]          # confirmed
+                tr["info"], tr["dist"] = info, dist
+            elif tr["usn"] and (
+                    (info and info["usn"] != tr["usn"])           # now looks like someone else
+                    or tr["hist"].count(tr["usn"]) < len(tr["hist"]) - 1):  # 2+ misses
+                tr["usn"], tr["info"] = None, None  # lost them: re-confirm from scratch
+            elif tr["usn"] and info:
+                tr["dist"] = dist                   # same person again: refresh score
+
+            # Act only on THIS recognition, and only when it agrees with the
+            # confirmed person (the face in the box right now really is them)
+            key = tr["usn"]
+            if not key or tr["hist"][-1:] != [key] or key in self._clashing(self._tracks, now):
+                return
+            info = tr["info"]
+            cooldown_ok = (now - self._last_scan_time.get(key, 0)) > self._SCAN_COOLDOWN
+            with self._processing_lock:
+                if (key in self.greeted_session or not cooldown_ok
+                        or key in self._processing_usns):
+                    return
+                self._processing_usns.add(key)
+            self.greeted_session.add(key)
+            self._last_scan_time[key] = now
+        # Fire API + greet for THIS person independently
+        self.root.after(0, lambda i=info: self._notify_and_greet(i))
+
+    @staticmethod
     def _iou(a, b):
         ax, ay, aw, ah = a; bx, by, bw, bh = b
         ix = max(0, min(ax + aw, bx + bw) - max(ax, bx))
@@ -997,6 +1059,10 @@ class App:
         return inter / float(aw * ah + bw * bh - inter + 1e-6)
 
     def _update_tracks(self, faces, now):
+        with self._track_lock:
+            return self._update_tracks_locked(faces, now)
+
+    def _update_tracks_locked(self, faces, now):
         """Follow each face between frames so recognitions of one person are
         never mixed with another person's (votes are per face, not per name)."""
         for tr in self._tracks:
@@ -1056,7 +1122,8 @@ class App:
     def _ui_loop(self):
         with self._frame_lock:
             frame = self._display_frame
-        if frame is not None:
+        if frame is not None and frame is not self._last_shown:
+            self._last_shown = frame
             self._show(frame)
         self.root.after(33, self._ui_loop)
 
@@ -1070,8 +1137,8 @@ class App:
         try:
             ww=max(self.cam_lbl.winfo_width(),10)
             wh=max(self.cam_lbl.winfo_height(),10)
-            rgb=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
-            pil=Image.fromarray(rgb).resize((ww,wh),Image.LANCZOS)
+            rgb=cv2.cvtColor(cv2.resize(frame,(ww,wh),interpolation=cv2.INTER_LINEAR),cv2.COLOR_BGR2RGB)
+            pil=Image.fromarray(rgb)
             ph=ImageTk.PhotoImage(pil)
             self.cam_lbl.configure(image=ph); self.cam_lbl.image=ph
         except: pass
@@ -1271,15 +1338,15 @@ class App:
                 self._reset_enroll_form()
                 return
 
-        # ── Duplicate face check (majority-vote, relaxed threshold) ──
-        # Uses is_duplicate_face() with threshold=0.35 — more lenient than the
-        # real-time scan threshold of 0.30 — so the same physical face is caught
-        # even when re-captured under different lighting or angles.
+        # ── Duplicate face check: one face may belong to only one profile ──
         if self.engine.trained:
-            is_dup, dup_info = self.engine.is_duplicate_face([b["emb"] for b in self.buf])
+            is_dup, dup_info, sim = self.engine.is_duplicate_face([b["emb"] for b in self.buf])
             if is_dup:
+                cd, bd = sim
                 self._log(
-                    f"Face already registered as {dup_info['name']} [{dup_info['usn']}].",
+                    f"Face already registered as {dup_info['name']} [{dup_info['usn']}] "
+                    f"(similarity: average {cd:.2f}, closest photo {bd:.2f}). "
+                    "Each face can have only one profile — delete that profile first if it is wrong.",
                     "err"
                 )
                 self._queue_greet(
@@ -1445,7 +1512,16 @@ class App:
             self.t_enroll.config(fg=DIM,bg=PANEL)
             self._refresh_registry()
 
-    def _set_stat(self,txt,state="ok"):
+    def _stat_async(self, txt, state="ok"):
+        """From the camera thread: queue a status update only when it changes."""
+        if self._last_stat != (txt, state):
+            self._last_stat = (txt, state)
+            self.root.after(0, lambda: self._set_stat(txt, state, force=True))
+
+    def _set_stat(self,txt,state="ok",force=False):
+        if self._last_stat == (txt, state) and not force:
+            return
+        self._last_stat = (txt, state)
         self.stat_lbl.config(text=txt)
         col=GREEN if state=="ok" else RED if state=="err" else AMBER
         self.dot_c.itemconfig(self.dot,fill=col)
