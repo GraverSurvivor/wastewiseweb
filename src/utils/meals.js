@@ -25,6 +25,10 @@ export const MEALS = [
   },
 ]
 
+// DEMO MODE: meals listed here are bookable, cancellable and scannable all day
+// (00:00-23:59 IST). Keep in sync with backend/app/meals.py; empty it to restore normal timings.
+export const DEMO_ALWAYS_OPEN_MEALS = new Set(['lunch'])
+
 const BOOKING_CUTOFF_MINUTES = {
   breakfast: 120,
   lunch: 120,
@@ -64,11 +68,12 @@ export function bookingCutoff(mealKey, day = new Date()) {
 }
 
 export function isBookingClosed(mealKey, now = new Date()) {
+  if (DEMO_ALWAYS_OPEN_MEALS.has(mealKey)) return false
   return now >= bookingCutoff(mealKey, now)
 }
 
 export function canCancelBooking(mealKey, now = new Date()) {
-  return now < bookingCutoff(mealKey, now)
+  return !isBookingClosed(mealKey, now)
 }
 
 export function mealWindowStart(mealKey, day = new Date()) {
@@ -80,11 +85,14 @@ export function mealWindowStart(mealKey, day = new Date()) {
 export function mealWindowEnd(mealKey, day = new Date()) {
   const meal = MEALS.find((m) => m.key === mealKey)
   if (!meal) return day
+  if (DEMO_ALWAYS_OPEN_MEALS.has(mealKey)) return atIstOnDay(day, { h: 23, m: 59 })
   return atIstOnDay(day, meal.end)
 }
 
 /** Meal currently in serving window, or null if none. */
 export function getActiveServingMeal(now = new Date()) {
+  const demoMeal = MEALS.find((m) => DEMO_ALWAYS_OPEN_MEALS.has(m.key))
+  if (demoMeal) return demoMeal.key
   for (const m of MEALS) {
     const a = atIstOnDay(now, m.start)
     const b = atIstOnDay(now, m.end)

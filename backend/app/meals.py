@@ -27,6 +27,10 @@ MEALS: tuple[MealDef, ...] = (
     MealDef("dinner", 19, 30, 21, 30),
 )
 
+# DEMO MODE: meals listed here are bookable, cancellable and scannable all day
+# (00:00-23:59 IST). Set to frozenset() to restore the normal mess timings.
+DEMO_ALWAYS_OPEN_MEALS: frozenset[str] = frozenset({"lunch"})
+
 BOOKING_CUTOFF_MINUTES = {
     "breakfast": 120,
     "lunch": 120,
@@ -59,6 +63,8 @@ def booking_cutoff_utc_for_display(meal_key: str, day: Optional[date] = None) ->
 
 
 def is_booking_closed(meal_key: str, when: Optional[datetime] = None) -> bool:
+    if meal_key in DEMO_ALWAYS_OPEN_MEALS:
+        return False
     when = when or now_ist()
     d = when.date()
     return when >= booking_cutoff_utc_for_display(meal_key, d)
@@ -73,10 +79,15 @@ def meal_window_end_ist(meal_key: str, day: Optional[date] = None) -> datetime:
     if not meal:
         return now_ist()
     d = day or now_ist().date()
+    if meal_key in DEMO_ALWAYS_OPEN_MEALS:
+        return _at_on_day(d, 23, 59) + timedelta(seconds=59)
     return _at_on_day(d, meal.end_h, meal.end_m)
 
 
 def get_active_serving_meal(when: Optional[datetime] = None) -> Optional[str]:
+    for m in MEALS:
+        if m.key in DEMO_ALWAYS_OPEN_MEALS:
+            return m.key
     when = when or now_ist()
     d = when.date()
     for m in MEALS:

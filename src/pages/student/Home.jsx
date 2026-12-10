@@ -9,6 +9,7 @@ import {
   canCancelBooking,
   formatRange,
   isBookingClosed,
+  mealWindowEnd,
   toISODateLocal,
 } from '../../utils/meals'
 import {
@@ -242,8 +243,7 @@ export function StudentHome() {
     const cleanups = []
     const now = new Date()
     for (const meal of MEALS) {
-      const end = new Date(now)
-      end.setHours(meal.end.h, meal.end.m, 0, 0)
+      const end = mealWindowEnd(meal.key, now)
       cleanups.push(scheduleMealEndReminder(meal.key, meal.label, end, (msg) => {
         if (typeof window !== 'undefined') window.alert(msg)
       }))
