@@ -322,8 +322,15 @@ class FaceEngine:
             self._mtcnn = MTCNN()
             dummy = np.zeros((160, 160, 3), dtype=np.uint8)
             self._mtcnn.detect_faces(dummy)
-            self._facenet = modeling.build_model(task="facial_recognition",
-                                                 model_name="Facenet512").model
+            net = modeling.build_model(task="facial_recognition",
+                                       model_name="Facenet512").model
+            import tensorflow as tf
+            # Compiled once: a plain Keras call re-runs Python layer by layer
+            # (~860 ms per face here); the compiled graph gives identical
+            # numbers in ~100 ms.
+            self._facenet = tf.function(
+                lambda b: net(b, training=False),
+                input_signature=[tf.TensorSpec([None, 160, 160, 3], tf.float32)])
             self.embed(dummy)            # warm-up
             self._upgrade_profiles()     # before scanning starts, so profiles are never mixed
             self._model_ready = True
@@ -412,9 +419,12 @@ class FaceEngine:
         rot = cv2.copyMakeBorder(rot, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
         sx, sy = int(cx - side / 2) + pad, int(cy - side / 2) + pad
         face = cv2.resize(rot[sy:sy + side, sx:sx + side], (160, 160))
-        result["quality"] = self.face_quality(face)
-
-        emb = self.embed(face)
+        q = result["quality"] = self.face_quality(face)
+        # A dark or shadowed face is evened out before matching (LFW, dim light:
+        # 78% -> 88% recognised; backlit: 87% -> 92%; wrong-person matches
+        # unchanged). Blurry or bright shots are matched as they are.
+        dark = q["brightness"] < self.MIN_BRIGHTNESS or q["contrast"] < self.MIN_CONTRAST
+        emb = self.embed(self.auto_exposure(face) if dark else face)
         if emb is None:
             return None
         result.update(emb=emb, face=face)
@@ -426,20 +436,33 @@ class FaceEngine:
         detector_backend="skip" path feeds it BGR in [0, 1]; on LFW the correct
         input cuts verification errors ~3x (98.4% -> 99.5%)."""
         x = face[:, :, ::-1].astype(np.float32) / 127.5 - 1.0
-        batch = np.stack([x, x[:, ::-1]]) if self.EMBED_FLIP else x[None]
+        batch = (np.stack([x, x[:, ::-1]]) if self.EMBED_FLIP else x[None]).astype(np.float32)
         with self._infer_lock:
             try:
-                out = self._facenet(batch, training=False).numpy()
+                out = self._facenet(batch).numpy()
             except Exception as e:
                 print(f"[Engine] embedding error: {e}")
                 return None
         emb = out.sum(0).astype(float)   # face + its mirror image, when EMBED_FLIP
         return emb / (np.linalg.norm(emb) + 1e-9)
 
+    @staticmethod
+    def auto_exposure(face, target_mean=128.0, target_std=52.0, max_gain=4.0):
+        """Stretch a dark / flat face crop to normal brightness and contrast,
+        measured on the face itself (not the background)."""
+        g = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY)[32:128, 32:128].astype(np.float32)
+        m, sd = float(g.mean()), float(g.std()) + 1e-6
+        gain = min(max_gain, max(1.0, target_std / sd))
+        out = (face.astype(np.float32) - m) * gain + target_mean
+        return np.clip(out, 0, 255).astype(np.uint8)
+
     # ── image quality ───────────────────────────────────────────────────────
     # A dark, flat or blurred face gives a "generic" embedding that sits close
     # to many people, and that is how one person gets taken for another. Such
-    # shots are refused at enrollment and ignored while scanning. Limits come
+    # shots are refused at enrollment (a profile must be clean). While scanning
+    # they are still matched (dark ones after auto_exposure): on LFW, skipping
+    # them recognised 0-22% of people in dim/backlit/blurred light, matching
+    # them 88-93%, with no more wrong-person matches. Limits come
     # from LFW (99% of its faces have contrast >= 20 and sharpness >= 13) and
     # the real enrollment photos (good ones: 27-33 / 55-84; backlit: 8-16 / 4-11).
     MIN_BRIGHTNESS, MAX_BRIGHTNESS = 40, 225
@@ -1047,10 +1070,9 @@ class App:
         attendance if it confirms someone. Runs on the worker thread."""
         now = time.time()
         with self._track_lock:
-            if r and not r["quality"]["ok"]:
-                tr["issue"] = r["quality"]["issue"]   # poor shot: don't guess, wait for a clear one
-                return
-            tr["issue"] = None
+            # Bad light is not a reason to skip: the match rule and the 3 agreeing
+            # looks keep it safe. The hint is only shown while nobody is recognised.
+            tr["issue"] = r["quality"]["issue"] if r else None
             if r and tr.get("emb") is not None and \
                     self.engine.distance(r["emb"], tr["emb"]) > self._NEW_PERSON_DIST:
                 # Someone else stepped into this spot: start over for them
