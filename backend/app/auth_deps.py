@@ -19,21 +19,33 @@ async def auth_user(token: str) -> dict:
         "apikey": s.supabase_anon_key,
         "Authorization": f"Bearer {token}",
     }
-    try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.get(url, headers=headers)
-    except httpx.HTTPError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="Could not reach Supabase auth service.",
-        ) from exc
+    response = None
+    for attempt in (1, 2):  # one retry for network blips / Supabase hiccups
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.get(url, headers=headers)
+        except httpx.HTTPError as exc:
+            if attempt == 2:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Could not reach Supabase auth service.",
+                ) from exc
+            continue
+        if response.status_code < 500 and response.status_code != 429:
+            break
 
-    if response.status_code == 401:
-        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    # 401 = expired token; 403 = session revoked (e.g. signed out on another
+    # device); 400/404 = malformed token or deleted user. All mean "sign in
+    # again", so report 401 and let clients refresh / re-login.
+    if response.status_code in (400, 401, 403, 404):
+        raise HTTPException(
+            status_code=401,
+            detail="Your login session has expired. Please sign in again.",
+        )
     if response.status_code >= 400:
         raise HTTPException(
-            status_code=500,
-            detail="Could not validate login session.",
+            status_code=503,
+            detail="Could not validate login session. Please try again.",
         )
 
     try:

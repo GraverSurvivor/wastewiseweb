@@ -9,6 +9,12 @@ export function apiRoot() {
   return '/api'
 }
 
+function reportExpiredSession(res, token) {
+  if (res.status === 401 && token && typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('messmate:session-expired'))
+  }
+}
+
 function detailMessage(detail) {
   if (typeof detail === 'string') return detail
   if (Array.isArray(detail))
@@ -57,6 +63,7 @@ export async function apiJson(path, { method = 'GET', token, body } = {}) {
     )
   }
   if (!res.ok) {
+    reportExpiredSession(res, token)
     const msg =
       data && typeof data === 'object' && data.detail
         ? detailMessage(data.detail)
@@ -96,6 +103,7 @@ export async function apiForm(path, { token, formData }) {
     }
   }
   if (!res.ok) {
+    reportExpiredSession(res, token)
     const msg =
       data && typeof data === 'object' && data.detail
         ? detailMessage(data.detail)

@@ -64,7 +64,25 @@ export function AuthProvider({ children }) {
         setStudent(null)
       }
     })
-    return () => subscription.unsubscribe()
+    // The API said our token is no longer valid (expired, or the session was ended
+    // from another device): try to refresh it; if that fails, sign out here so the
+    // app sends the user back to the login page instead of failing every request.
+    let recovering = false
+    const onExpired = async () => {
+      if (recovering) return
+      recovering = true
+      try {
+        const { data, error } = await supabase.auth.refreshSession()
+        if (error || !data?.session) await supabase.auth.signOut({ scope: 'local' })
+      } finally {
+        recovering = false
+      }
+    }
+    window.addEventListener('messmate:session-expired', onExpired)
+    return () => {
+      subscription.unsubscribe()
+      window.removeEventListener('messmate:session-expired', onExpired)
+    }
   }, [loadProfileAndStudent])
 
   const signIn = useCallback(
@@ -161,7 +179,9 @@ const resetPassword = useCallback(async (email) => {
 
   const signOut = useCallback(async () => {
     setAuthError(null)
-    if (supabase) await supabase.auth.signOut()
+    // 'local' signs out only this browser. The default ('global') also kills the
+    // session on every other device, including the BioScan scanner's login.
+    if (supabase) await supabase.auth.signOut({ scope: 'local' })
   }, [])
 
   const getAccessToken = useCallback(async () => {
