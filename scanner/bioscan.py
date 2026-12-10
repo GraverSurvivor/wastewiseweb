@@ -213,12 +213,17 @@ class FaceEngine:
     """
     Recognition pipeline (identical for enrollment and scanning):
       colour crop around the Haar box -> MTCNN (face + eyes/nose/mouth) ->
-      rotate so the eyes are level -> square face crop -> FaceNet512 embedding.
+      rotate so the eyes are level -> square face crop -> quality check (light,
+      contrast, sharpness) -> FaceNet512 embedding (RGB in [-1, 1], face + mirror).
     A face is matched only when it is close to one person AND clearly closer
     to them than to anybody else (see MATCH_DISTANCE / MATCH_MARGIN).
     """
-    PIPELINE       = 2      # profiles saved by older versions can't be compared with this one
-    MATCH_DISTANCE = 0.35   # FaceNet512 cosine distance (same person ~0.10, different people 0.36+)
+    PIPELINE       = 3      # profiles saved by older versions can't be compared with this one
+    EMBED_FLIP     = True   # average each face with its mirror image (steadier embeddings)
+    # Tuned on LFW (311 enrolled people x 5 photos, 784 scans of them + 600 strangers):
+    # per single frame 94% recognised, 7/600 strangers matched someone (was 21/600
+    # with the old input + 0.35 limit). The scanner also needs 3 agreeing frames.
+    MATCH_DISTANCE = 0.30   # FaceNet512 cosine distance to the person's closest pose
     MATCH_MARGIN   = 0.10   # best match must beat the runner-up person by this much
     SCAN_MIN_CONF  = 0.80   # MTCNN confidence needed to use a face (turned heads score lower)
     ENROLL_MIN_CONF = 0.80
@@ -247,15 +252,48 @@ class FaceEngine:
     def outdated_profiles(self):
         return [v for v in self.db.values() if not self._usable(v)]
 
+    def _upgrade_profiles(self):
+        """Profiles from the previous pipeline (2) saved their aligned 160x160 face
+        crops, so they are re-embedded with the corrected model input instead of
+        asking everyone to enroll again. A profile whose photos fail the quality
+        check stays disabled until that person enrolls again in better light."""
+        self.upgrade_report = {"upgraded": [], "refused": []}
+        changed = False
+        for label, info in self.db.items():
+            if info.get("pipeline") != 2:
+                continue
+            paths = [os.path.join(FACES_DIR, label, f"{i}.jpg") for i in range(len(info.get("embeddings") or []))]
+            faces = [cv2.imread(p) for p in paths if os.path.exists(p)]
+            if not faces or len(faces) != len(paths) or any(f is None or f.shape[:2] != (160, 160) for f in faces):
+                continue
+            issues = [q["issue"] for q in map(self.face_quality, faces) if not q["ok"]]
+            if issues:
+                if info.get("needs_reenroll") != issues[0]:
+                    info["needs_reenroll"] = issues[0]; changed = True
+                self.upgrade_report["refused"].append((info.get("name", "?"), info.get("usn", "?"), issues[0]))
+                continue
+            embs = [self.embed(f) for f in faces]
+            if any(e is None for e in embs):
+                continue
+            info.update(pipeline=self.PIPELINE, embeddings=[list(map(float, e)) for e in embs],
+                        embedding=np.mean(embs, axis=0).tolist())
+            info.pop("needs_reenroll", None)
+            self.upgrade_report["upgraded"].append((info.get("name", "?"), info.get("usn", "?")))
+            changed = True
+        if changed:
+            save_db(self.db)
+
     def _load_models(self):
         try:
-            from deepface import DeepFace
+            from deepface.modules import modeling
             from mtcnn import MTCNN
             self._mtcnn = MTCNN()
             dummy = np.zeros((160, 160, 3), dtype=np.uint8)
             self._mtcnn.detect_faces(dummy)
-            DeepFace.represent(dummy, model_name="Facenet512",
-                               detector_backend="skip", enforce_detection=False)
+            self._facenet = modeling.build_model(task="facial_recognition",
+                                                 model_name="Facenet512").model
+            self.embed(dummy)            # warm-up
+            self._upgrade_profiles()     # before scanning starts, so profiles are never mixed
             self._model_ready = True
             print("[Engine] MTCNN + FaceNet512 loaded and ready")
         except Exception as e:
@@ -338,18 +376,58 @@ class FaceEngine:
         rot = cv2.copyMakeBorder(rot, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
         sx, sy = int(cx - side / 2) + pad, int(cy - side / 2) + pad
         face = cv2.resize(rot[sy:sy + side, sx:sx + side], (160, 160))
+        result["quality"] = self.face_quality(face)
 
-        from deepface import DeepFace
+        emb = self.embed(face)
+        if emb is None:
+            return None
+        result.update(emb=emb, face=face)
+        return result
+
+    def embed(self, face):
+        """160x160 BGR face crop -> unit-length FaceNet512 embedding.
+        FaceNet512 was trained on RGB pixels scaled to [-1, 1]. DeepFace's
+        detector_backend="skip" path feeds it BGR in [0, 1]; on LFW the correct
+        input cuts verification errors ~3x (98.4% -> 99.5%)."""
+        x = face[:, :, ::-1].astype(np.float32) / 127.5 - 1.0
+        batch = np.stack([x, x[:, ::-1]]) if self.EMBED_FLIP else x[None]
         with self._infer_lock:
             try:
-                rep = DeepFace.represent(face, model_name="Facenet512",
-                                         detector_backend="skip", enforce_detection=False)
+                out = self._facenet(batch, training=False).numpy()
             except Exception as e:
                 print(f"[Engine] embedding error: {e}")
                 return None
-        emb = np.array(rep[0]["embedding"], dtype=float)
-        result.update(emb=emb / (np.linalg.norm(emb) + 1e-9), face=face)
-        return result
+        emb = out.sum(0).astype(float)   # face + its mirror image, when EMBED_FLIP
+        return emb / (np.linalg.norm(emb) + 1e-9)
+
+    # ── image quality ───────────────────────────────────────────────────────
+    # A dark, flat or blurred face gives a "generic" embedding that sits close
+    # to many people, and that is how one person gets taken for another. Such
+    # shots are refused at enrollment and ignored while scanning. Limits come
+    # from LFW (99% of its faces have contrast >= 20 and sharpness >= 13) and
+    # the real enrollment photos (good ones: 27-33 / 55-84; backlit: 8-16 / 4-11).
+    MIN_BRIGHTNESS, MAX_BRIGHTNESS = 40, 225
+    MIN_CONTRAST  = 18
+    MIN_SHARPNESS = 12
+
+    @classmethod
+    def face_quality(cls, face):
+        """Measures the middle of the 160x160 face crop (skin, eyes, nose, mouth;
+        not the background). Returns {"ok", "issue", "brightness", "contrast", "sharpness"}."""
+        g = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY)[32:128, 32:128]
+        b, c = float(g.mean()), float(g.std())
+        s = float(cv2.Laplacian(g, cv2.CV_64F).var())
+        issue = None
+        if b < cls.MIN_BRIGHTNESS:
+            issue = "TOO DARK - FACE THE LIGHT"
+        elif b > cls.MAX_BRIGHTNESS:
+            issue = "TOO BRIGHT - MOVE OUT OF DIRECT LIGHT"
+        elif c < cls.MIN_CONTRAST:
+            issue = "FACE IN SHADOW - FACE THE LIGHT, NOT A WINDOW"
+        elif s < cls.MIN_SHARPNESS:
+            issue = "BLURRY - HOLD STILL"
+        return {"ok": issue is None, "issue": issue,
+                "brightness": b, "contrast": c, "sharpness": s}
 
     # ── matching ────────────────────────────────────────────────────────────
 
@@ -440,6 +518,7 @@ class App:
     _CONFIRM_RECOGNITIONS = 3    # same person this many times in a row on one face before acting
     _RECOGNIZE_EVERY      = 0.25 # seconds between recognitions of the same face
     _TRACK_TIMEOUT        = 1.0  # forget a face this long after it leaves the frame
+    _NEW_PERSON_DIST      = 0.55 # a face this far from the previous look of its box is someone new
     _POSE_YAW   = 0.10   # head turn needed vs the straight sample (nose offset, in eye-widths)
     _POSE_PITCH = 0.06   # chin up/down needed vs the straight sample
     _POSE_MAX_YAW = 1.2  # only a fully side-on face is refused
@@ -515,7 +594,13 @@ class App:
         else:
             self._set_stat("AI MODEL READY", "ok")
             self._log("FaceNet512 model loaded — ready to enroll/scan", "ok")
-            old = self.engine.outdated_profiles()
+            rep = getattr(self.engine, "upgrade_report", {"upgraded": [], "refused": []})
+            for name, usn in rep["upgraded"]:
+                self._log(f"Profile upgraded to the more accurate model: {name} [{usn}]", "ok")
+            for name, usn, issue in rep["refused"]:
+                self._log(f"{name} [{usn}] must enroll again — saved photos are poor "
+                          f"({issue.lower()}). Their profile is disabled until then.", "err")
+            old = [v for v in self.engine.outdated_profiles() if not v.get("needs_reenroll")]
             if old:
                 self._log(f"{len(old)} profile(s) were enrolled with the old, less accurate "
                           "method and are ignored while scanning — enroll them again: "
@@ -755,8 +840,19 @@ class App:
                     if tr["seen"] == now and now - tr["last_rec"] >= self._RECOGNIZE_EVERY:
                         tr["last_rec"] = now
                         r = self.engine.analyze(frame, tr["box"])
+                        if r and not r["quality"]["ok"]:
+                            tr["issue"] = r["quality"]["issue"]   # poor shot: don't guess, wait for a clear one
+                            continue
+                        tr["issue"] = None
+                        if r and tr.get("emb") is not None and \
+                                self.engine.distance(r["emb"], tr["emb"]) > self._NEW_PERSON_DIST:
+                            # Someone else stepped into this spot: start over for them
+                            tr.update(hist=[], usn=None, info=None, dist=1.0)
+                        if r:
+                            tr["emb"] = r["emb"]
                         info, dist = (self.engine.match(r["emb"]) if r else (None, 1.0))
                         tr["hist"].append(info["usn"] if info else None)
+                        tr["rec_at"] = now
                         tr["hist"] = tr["hist"][-self._CONFIRM_RECOGNITIONS:]
                         n = self._CONFIRM_RECOGNITIONS
                         if len(tr["hist"]) == n and tr["hist"][0] and len(set(tr["hist"])) == 1:
@@ -823,7 +919,13 @@ class App:
                         with self._processing_lock:
                             already_processing = key in self._processing_usns
 
-                        if (key not in self.greeted_session
+                        # Act only on a recognition made on THIS frame that agrees with
+                        # the confirmed person. Between recognitions the box keeps its
+                        # last name, and a new person may already be standing there.
+                        fresh = tr.get("rec_at") == now and tr["hist"][-1:] == [key]
+
+                        if (fresh
+                                and key not in self.greeted_session
                                 and cooldown_ok
                                 and not already_processing):
 
@@ -849,8 +951,9 @@ class App:
                     else:
                         # Unknown face
                         cv2.rectangle(display,(fx,fy),(fx+fw,fy+fh),(0,130,130),2)
-                        put_text(display,"UNKNOWN",(fx,fy-8),
-                                    cv2.FONT_HERSHEY_PLAIN,1.1,(0,130,130),1)
+                        put_text(display, tr.get("issue") or "UNKNOWN", (fx,fy-8),
+                                    cv2.FONT_HERSHEY_PLAIN,1.1,
+                                    (0,204,255) if tr.get("issue") else (0,130,130),1)
 
                 face_count = len(all_faces)
                 if face_count:
@@ -907,7 +1010,8 @@ class App:
                 self._next_track_id += 1
                 self._tracks.append({"id": self._next_track_id, "box": box, "seen": now,
                                      "matched": True, "last_rec": 0.0, "hist": [],
-                                     "usn": None, "info": None, "dist": 1.0})
+                                     "usn": None, "info": None, "dist": 1.0,
+                                     "emb": None, "issue": None})
         self._tracks = [t for t in self._tracks if now - t["seen"] <= self._TRACK_TIMEOUT]
         return self._tracks
 
@@ -1110,6 +1214,11 @@ class App:
         sample = self.engine.analyze(frame, largest, min_conf=FaceEngine.ENROLL_MIN_CONF)
         if sample is None:
             refuse("Face not clear. Look at the camera in good light"); return
+        if not sample["quality"]["ok"]:
+            q = sample["quality"]
+            self._log(f"Photo refused: {q['issue'].lower()} (brightness {q['brightness']:.0f}, "
+                      f"contrast {q['contrast']:.0f}, sharpness {q['sharpness']:.0f})", "hi")
+            refuse(q["issue"].capitalize()); return
 
         # ── The pose asked for must actually be the pose captured ──
         hint, col = self._pose_feedback(n, sample["pose"])
