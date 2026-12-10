@@ -162,15 +162,34 @@ TEXT="#c0e8c8"; MUTED="#2a5a38"; DIM="#567a5e"
 FM=("Courier New",11); FMS=("Courier New",10); FSM=("Courier New",9)
 FT=("Courier New",14,"bold")
 
+class RegistryError(Exception):
+    pass
+
 def load_db():
+    """Profiles from registry.json. An unreadable file is NOT treated as empty:
+    the next save would then overwrite every profile with just one."""
+    if not os.path.exists(DB_FILE):
+        return {}
     try:
-        if os.path.exists(DB_FILE):
-            with open(DB_FILE) as f: return json.load(f)
-    except: pass
-    return {}
+        with open(DB_FILE, encoding="utf-8") as f:
+            db = json.load(f)
+        if not isinstance(db, dict):
+            raise ValueError("top level is not an object")
+        return db
+    except (OSError, ValueError) as e:
+        raise RegistryError(
+            f"The face registry could not be read:\n{DB_FILE}\n\n{e}\n\n"
+            "Nothing has been changed. Restore the file from a backup (or delete it "
+            "to start with no profiles), then open BioScan again.") from e
 
 def save_db(db):
-    with open(DB_FILE,"w") as f: json.dump(db,f,indent=2)
+    """Write to a temp file, flush to disk, then swap it in: a crash or power cut
+    mid-save leaves the old registry intact instead of a half-written file."""
+    tmp = DB_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(db, f, indent=2)
+        f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, DB_FILE)
 
 def next_label(db):
     return max((int(k) for k in db), default=0)+1
@@ -235,6 +254,10 @@ class FaceEngine:
         # Local contrast fix: works with a bright window/wall behind the person
         self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         self.db         = load_db()
+        # Profiles are changed by the UI (enroll/delete) and the model thread
+        # (startup upgrade) and read by the recognition worker: all changes hold
+        # this lock, and loops run over a snapshot so they never see the dict resize.
+        self._db_lock   = threading.RLock()
         self._model_ready = False
         self._mtcnn     = None
         # TensorFlow models are shared by the camera thread and the UI thread
@@ -244,22 +267,31 @@ class FaceEngine:
 
     @property
     def trained(self):
-        return any(self._usable(v) for v in self.db.values())
+        return any(self._usable(v) for _, v in self.profiles())
 
     def _usable(self, info):
         return info.get("pipeline") == self.PIPELINE and info.get("embeddings")
 
     def outdated_profiles(self):
-        return [v for v in self.db.values() if not self._usable(v)]
+        return [v for _, v in self.profiles() if not self._usable(v)]
+
+    def profiles(self):
+        """Snapshot of (label, info) pairs, safe to loop over from any thread."""
+        with self._db_lock:
+            return list(self.db.items())
 
     def _upgrade_profiles(self):
         """Profiles from the previous pipeline (2) saved their aligned 160x160 face
         crops, so they are re-embedded with the corrected model input instead of
         asking everyone to enroll again. A profile whose photos fail the quality
         check stays disabled until that person enrolls again in better light."""
+        with self._db_lock:
+            self._upgrade_profiles_locked()
+
+    def _upgrade_profiles_locked(self):
         self.upgrade_report = {"upgraded": [], "refused": []}
         changed = False
-        for label, info in self.db.items():
+        for label, info in list(self.db.items()):
             if info.get("pipeline") != 2:
                 continue
             paths = [os.path.join(FACES_DIR, label, f"{i}.jpg") for i in range(len(info.get("embeddings") or []))]
@@ -447,7 +479,7 @@ class FaceEngine:
     def rank(self, emb):
         """[(distance, label, info)] for every usable profile, closest first."""
         scored = [(self._profile_distance(emb, info), label, info)
-                  for label, info in self.db.items() if self._usable(info)]
+                  for label, info in self.profiles() if self._usable(info)]
         return sorted(scored, key=lambda t: t[0])
 
     def match(self, emb):
@@ -476,7 +508,7 @@ class FaceEngine:
         new /= np.linalg.norm(new, axis=1, keepdims=True)
         c_new = new.mean(0); c_new /= np.linalg.norm(c_new)
         hit = None
-        for label, info in (self.db if profiles is None else profiles).items():
+        for label, info in (self.profiles() if profiles is None else list(profiles.items())):
             if not self._usable(info):
                 continue
             old = np.asarray(info["embeddings"], float)
@@ -492,7 +524,7 @@ class FaceEngine:
     def duplicate_profiles(self):
         """Pairs of saved profiles that look like the same face (made before
         the duplicate check was strict). [(info_a, info_b, (centroid, best))]"""
-        out, items = [], [(l, v) for l, v in self.db.items() if self._usable(v)]
+        out, items = [], [(l, v) for l, v in self.profiles() if self._usable(v)]
         for i, (la, a) in enumerate(items):
             for lb, b in items[i + 1:]:
                 dup, _, sim = self.is_duplicate_face(a["embeddings"], {lb: b})
@@ -509,9 +541,15 @@ class FaceEngine:
             print("[Engine] Enrollment failed — missing embeddings")
             return False
         usn = usn.upper()
-        # Replace an older-format profile for the same USN
-        for old in [k for k, v in self.db.items() if v.get("usn", "").upper() == usn]:
-            self.delete(old)
+        with self._db_lock:
+            # Replace an older-format profile for the same USN
+            for old in [k for k, v in self.db.items() if v.get("usn", "").upper() == usn]:
+                self.delete(old)
+            self._store(label, name, usn, samples, embs)
+        print(f"[Engine] Enrolled {name} ({len(embs)} poses)")
+        return True
+
+    def _store(self, label, name, usn, samples, embs):
         self.db[str(label)] = {
             "name":       name,
             "usn":        usn,
@@ -525,15 +563,14 @@ class FaceEngine:
         os.makedirs(d, exist_ok=True)
         for i, s in enumerate(samples):
             cv2.imwrite(os.path.join(d, f"{i}.jpg"), s["face"])
-        print(f"[Engine] Enrolled {name} ({len(embs)} poses)")
-        return True
 
     def delete(self, ls):
         import shutil
-        d=os.path.join(FACES_DIR,ls)
-        if os.path.exists(d): shutil.rmtree(d)
-        self.db.pop(ls,None); save_db(self.db)
-        if os.path.exists(MODEL_FILE) and not self.db: os.remove(MODEL_FILE)
+        with self._db_lock:
+            d=os.path.join(FACES_DIR,ls)
+            if os.path.exists(d): shutil.rmtree(d)
+            self.db.pop(ls,None); save_db(self.db)
+            if os.path.exists(MODEL_FILE) and not self.db: os.remove(MODEL_FILE)
 
 
 class App:
@@ -1329,7 +1366,7 @@ class App:
             self._log("Capture 5 face samples before saving", "err"); return
 
         # ── Duplicate USN check (old-format profiles may be re-enrolled over) ──
-        for label, info in self.engine.db.items():
+        for label, info in self.engine.profiles():
             if info.get('usn', '').upper() == usn and self.engine._usable(info):
                 self._log(f"USN {usn} already enrolled as {info['name']}. Delete existing profile first.", "err")
                 self._queue_greet("DUPLICATE USN BLOCKED", f"{info['name']} | {usn} already registered", (255,100,0))
@@ -1452,7 +1489,7 @@ class App:
     def _refresh_registry(self):
         for w in self.reg_inner.winfo_children():
             w.destroy()
-        db = self.engine.db
+        db = dict(self.engine.profiles())
         if not db:
             tk.Label(self.reg_inner, text="No profiles enrolled yet.",
                      font=FSM, bg="#050f08", fg=MUTED).pack(padx=8, pady=6, anchor="w")
@@ -1486,7 +1523,7 @@ class App:
 
     def api_unenroll(self, usn):
         """Clear face_registered in the app's database (best effort, background)."""
-        if any(info.get("usn") == usn for info in self.engine.db.values()):
+        if any(info.get("usn") == usn for _, info in self.engine.profiles()):
             return
         def _go():
             try:
@@ -1545,6 +1582,11 @@ class App:
 
 if __name__=="__main__":
     root=tk.Tk()
-    app=App(root)
+    try:
+        app=App(root)
+    except RegistryError as e:
+        root.withdraw()
+        messagebox.showerror("BioScan — registry unreadable", str(e))
+        root.destroy(); sys.exit(1)
     root.protocol("WM_DELETE_WINDOW",app.on_close)
     root.mainloop()
